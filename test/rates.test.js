@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { readRelayRate, relayOrigin } from "../src/rates.js"
+import { billingOrigins, readRelayRate, relayOrigin, syncTarget } from "../src/rates.js"
 import { rateOf } from "../src/overview.js"
 
 const billing = {
@@ -25,4 +25,15 @@ test("uses only a relay's own HTTPS origin and explains the native rate preceden
   expect(rateOf(p, "b", cached)).toMatchObject({ base: 0.28, source: "key" })
   expect(rateOf(p, "a", { ...cached, origin: "https://old.example" })).toMatchObject({ base: 0.8, source: "provider" })
   expect(rateOf({}, "a")).toMatchObject({ base: 1, source: "default" })
+})
+
+test("same-origin relay nodes can sync without a balance URL; model-priced relays cannot write a Key-wide rate", () => {
+  const p = { key: "fixture", chat: "https://relay.example/v1" }
+  const known = billingOrigins([{ ...p, balanceURL: "https://relay.example/v1/usage" }])
+  expect(syncTarget(p, known)).toEqual({ origin: "https://relay.example" })
+  expect(syncTarget({ ...p, chat: "https://other.relay.example/v1" }, known)).toEqual({ reason: "unknown" })
+  expect(syncTarget({ ...p, responses: "https://other.example/v1" }, known)).toEqual({ reason: "unknown" })
+  expect(syncTarget({ ...p, authHeader: "X-Key" }, known)).toEqual({ reason: "auth" })
+  expect(syncTarget({ ...p, id: "renamed", chat: "https://api.iiiiitoken.com/v1",
+    balanceURL: "https://api.iiiiitoken.com/v1/usage" }, known)).toEqual({ reason: "model-priced" })
 })

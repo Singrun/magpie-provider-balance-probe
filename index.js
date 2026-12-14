@@ -1,6 +1,6 @@
 /**
  * magpie-provider-balance-probe: Magpie 第三方 Provider 余额探针工具插件
- * 严格遵循 Magpie 插件规范，仅暴露显式可调用的维护工具，不在宿主中产生未授权后台副作用
+ * 提供按需维护工具及 Magpie 供应商速览。
  */
 
 import { autoConfigureProviders } from "./src/configurator.js"
@@ -38,10 +38,15 @@ const ProviderBalanceProbePlugin = async (input, options) => {
               type: "boolean",
               description: "是否重新探测默认 API Key 鉴权的供应商（可选；不会探测自定义认证供应商）",
             },
+            providers: { type: "array", items: { type: "string" }, minItems: 1, description: "只处理这些供应商 ID；省略时扫描全部" },
+            dryRun: { type: "boolean", default: false, description: "只验证接口，不保存配置" },
           },
         },
         async execute(args, ctx) {
           const res = await autoConfigureProviders({
+            customDir: input?.magpie ? input.directory : undefined,
+            ids: args?.providers,
+            dryRun: args?.dryRun === true,
             force: Boolean(args?.force),
             signal: ctx?.abort,
           })

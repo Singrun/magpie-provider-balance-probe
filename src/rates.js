@@ -8,6 +8,9 @@ import { readLimitedText } from "./detector.js"
 const exec = promisify(execFile)
 const BILLING = "/v1/sub2api/billing"
 const USAGE = "/v1/usage"
+// This relay prices models differently under the same Key. A group rate is
+// not a substitute for its model prices, regardless of the provider's name.
+const modelPricedHost = "iiiiitoken.com"
 
 export async function readProviders(directory) {
   const data = JSON.parse(await readFile(path.join(directory, "providers.json"), "utf8"))
@@ -24,22 +27,52 @@ export function keysOf(provider) {
     }))
 }
 
+export function isOff(item, now = Date.now()) {
+  const until = item?.offUntil
+  return Boolean(item?.off && (!until || Date.parse(until) > now))
+}
+
+function apiOrigins(provider) {
+  return [...new Set([provider.chat, provider.responses, provider.anthropic, provider.gemini, provider.mediaURL].flatMap(raw => {
+    try {
+      const url = new URL(raw.trim())
+      return url.protocol === "https:" && !url.username && !url.password ? [url.origin] : []
+    } catch {
+      return []
+    }
+  }))]
+}
+
 export function relayOrigin(provider) {
   try {
     const b = new URL(provider.balanceURL)
-    if (b.protocol !== "https:" || b.username || b.password || b.search || b.hash || b.pathname !== USAGE) return null
-    const sameOrigin = [provider.chat, provider.responses, provider.anthropic].some(raw => {
-      try { return new URL(raw).origin === b.origin } catch { return false }
-    })
-    return sameOrigin ? b.origin : null
+    if (b.protocol !== "https:" || b.username || b.password || b.search || b.hash ||
+        !b.pathname.endsWith(USAGE) || (provider.balanceMethod || "GET").toUpperCase() !== "GET") return null
+    return apiOrigins(provider).includes(b.origin) ? b.origin : null
   } catch {
     return null
   }
 }
 
-export function canSyncRates(p) {
-  return Boolean(p && !p.account && !p.off && !p.hidden && !p.balanceToken &&
-    !Object.keys(p.headers || {}).length && relayOrigin(p) && keysOf(p).some(k => !k.off))
+export function billingOrigins(providers) {
+  return new Set(providers.filter(p => p && !p.hidden).map(relayOrigin).filter(Boolean))
+}
+
+export function syncTarget(p, known = new Set()) {
+  if (!p || isOff(p) || p.hidden) return { reason: "off" }
+  const origins = apiOrigins(p)
+  if (origins.some(origin => {
+    const host = new URL(origin).hostname
+    return host === modelPricedHost || host.endsWith(`.${modelPricedHost}`)
+  })) return { reason: "model-priced" }
+  if (p.account || !keysOf(p).some(k => !isOff(k))) return { reason: "no-key" }
+  if (p.balanceToken || p.authHeader || p.accessKeyID || p.clientCert ||
+      Object.keys(p.headers || {}).length || Object.keys(p.keyBalanceAuth || {}).length) return { reason: "auth" }
+  const own = relayOrigin(p)
+  // Reuse a same-origin Sub2API signal from another provider. Don't guess
+  // from names, sibling subdomains or a provider spanning multiple origins.
+  const origin = own || (origins.length === 1 && known.has(origins[0]) ? origins[0] : null)
+  return origin ? { origin } : { reason: "unknown" }
 }
 
 export function readRelayRate(data) {
@@ -61,14 +94,16 @@ export async function syncRelayRates({ directory, ids, apply = false, fetchFn = 
     throw new Error("Name at least one provider by its exact ID")
   }
   const providers = await readProviders(directory)
+  const known = billingOrigins(providers)
   const selected = [...new Set(ids)].map(id => {
     const matches = providers.filter(p => p?.id === id)
     const p = matches[0]
-    if (matches.length !== 1 || !canSyncRates(p)) {
-      throw new Error(`Provider ${id} is not an enabled Sub2API relay with default Key authentication`)
+    const { origin, reason } = syncTarget(p, known)
+    if (matches.length !== 1 || !origin) {
+      throw new Error(`Provider ${id} does not support fixed Key rate sync${reason ? ` (${reason})` : ""}`)
     }
-    const keys = keysOf(p).filter(k => !k.off)
-    return { p, origin: relayOrigin(p), keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
+    const keys = keysOf(p).filter(k => !isOff(k))
+    return { p, origin, keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
   })
 
   // Finish reading every selected key before saving any of them.

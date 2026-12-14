@@ -1,6 +1,6 @@
 {
   "name": "magpie-provider-balance-probe",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Magpie plugin for detecting third-party provider balance endpoints and repairing native balance settings",
   "keywords": [
     "magpie",
@@ -43,6 +43,7 @@
     "./server": "./index.js"
   },
   "magpie": {
+    "permissions": ["providers:list"],
     "page": {
       "title": "Provider overview",
       "file": "page/index.html",

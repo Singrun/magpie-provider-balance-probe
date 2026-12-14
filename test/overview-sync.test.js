@@ -10,7 +10,7 @@ test("only a deliberate POST from the overview syncs the selected provider and r
   try {
     const p = { id: "relay", name: "Relay", key: "fixture-key", keyName: "private label", off: false,
       chat: "https://relay.example/v1", balanceURL: "https://relay.example/v1/usage", topUpRate: 0.07 }
-    const b = { ...p, id: "disabled", off: true }
+    const b = { ...p, id: "disabled", name: "Disabled relay", off: true }
     const file = path.join(directory, "providers.json")
     const save = () => writeFile(file, JSON.stringify({ providers: [p, b] }))
     await save()
@@ -25,14 +25,14 @@ test("only a deliberate POST from the overview syncs the selected provider and r
     const base = "http://127.0.0.1:3497"
     const render = id => handler(new Request(`${base}/?provider=${id}&lang=zh`)).then(r => r.text())
     const page = await render("relay")
-    const token = page.match(/data-sync="([a-f0-9]+)"/)?.[1]
+    const token = page.match(/data-action="sync-rates" data-token="([a-f0-9]+)"/)?.[1]
     expect(token).toBeTruthy()
     expect(page).not.toContain(p.key)
     expect(page).not.toContain(p.keyName)
     expect(page).toContain("<code>https://relay.example</code>")
     expect(page).toContain("<details open>")
     expect(page).toContain("<details>")
-    expect(await render("disabled")).not.toContain("data-sync=")
+    expect(await render("disabled")).not.toContain('data-action="sync-rates"')
     const defaultPage = await handler(new Request(`${base}/?lang=zh`)).then(r => r.text())
     expect(defaultPage).toContain('data-provider="relay"')
     const post = (body, origin) => handler(new Request(`${base}/sync-rates?provider=relay&lang=zh`, {
@@ -47,6 +47,60 @@ test("only a deliberate POST from the overview syncs the selected provider and r
     expect(updated).toContain("倍率已同步。")
     expect(updated).toContain('<dd class="value">0.28×</dd>')
     expect(calls).toBe(1)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("uses the native roster and repairs only the selected node with its own Key", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "overview-balance-"))
+  try {
+    const { autoConfigureProviders } = await import("../src/configurator.js")
+    const { readProviders } = await import("../src/rates.js")
+    const base = "http://127.0.0.1:3497"
+    const providers = [
+      { id: "a", chat: "https://relay.example/v1", key: "fixture-a" },
+      { id: "b", chat: "https://relay.example/v1", key: "fixture-b" },
+      { id: "blocked", chat: "https://relay.example/v1", key: "fixture-blocked" },
+      { id: "removed", name: "Old preference", models: ["old"], off: true },
+      { id: "codex", off: true, offUntil: "2000-01-01T00:00:00Z" },
+    ]
+    await writeFile(path.join(directory, "providers.json"), JSON.stringify({ providers }))
+    const roster = JSON.stringify([
+      { id: "a", name: "Native A" }, { id: "b", name: "Native B" }, { id: "codex", name: "ChatGPT" },
+      { id: "blocked", name: "Blocked relay" },
+    ])
+    const query = new URLSearchParams({ provider: "b", lang: "zh", roster })
+    const calls = []
+    const handler = overviewHandler(directory, undefined, opts => autoConfigureProviders({
+      ...opts,
+      fetchFn: (url, { headers }) => {
+        calls.push({ host: new URL(url).hostname, auth: headers.Authorization })
+        if (headers.Authorization === "Bearer fixture-blocked") return new Response(null, { status: 403 })
+        return Response.json({ mode: "quota_limited", remaining: 8 })
+      },
+    }))
+    const before = await handler(new Request(`${base}/?${query}`)).then(r => r.text())
+    const token = before.match(/data-action="repair-balance" data-token="([a-f0-9]+)"/)?.[1]
+    expect(token).toBeTruthy()
+    expect(before).toContain("Native B")
+    expect(before).toContain("ChatGPT")
+    expect(before).toContain('启用 <span class="count">4</span>')
+    expect(before).not.toContain("Old preference")
+    expect(calls).toEqual([])
+    const result = await handler(new Request(`${base}/repair-balance?${query}`, { method: "POST", body: token }))
+    expect(result.status).toBe(200)
+    expect(await result.text()).toContain("余额配置已保存到当前供应商。")
+    expect(calls).toEqual([{ host: "relay.example", auth: "Bearer fixture-b" }])
+    const [a, b] = await readProviders(directory)
+    expect(a).toEqual(providers[0])
+    expect(b).toMatchObject({ id: "b", balancePath: "$remaining", balanceMethod: "GET" })
+    expect(b.keyPriceRates).toBeUndefined()
+    query.set("provider", "blocked")
+    const denied = await handler(new Request(`${base}/repair-balance?${query}`, { method: "POST", body: token }))
+    expect(denied.status).toBe(200)
+    expect(await denied.text()).toContain("站点余额接口拒绝当前节点（HTTP 403），配置未改动。")
+    expect((await readProviders(directory))[2]).toEqual(providers[2])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

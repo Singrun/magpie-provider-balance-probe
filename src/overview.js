@@ -1,22 +1,32 @@
 import path from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { canSyncRates, readProviders, keysOf, relayOrigin, syncRelayRates } from "./rates.js"
+import { billingOrigins, isOff, readProviders, keysOf, relayOrigin, syncTarget, syncRelayRates } from "./rates.js"
 import { readLimitedText } from "./detector.js"
+import { autoConfigureProviders, balanceRepairTarget } from "./configurator.js"
 
 const defaultPort = 3497
 const syncScript = `
 document.addEventListener("click", async event => {
-  const button = event.target.closest("button[data-sync]");
+  const link = event.target.closest("a[data-overview-link]");
+  if (link) {
+    const roster = new URLSearchParams(location.search).get("roster");
+    if (roster === null) return;
+    const next = new URL(link.href);
+    next.searchParams.set("roster", roster);
+    link.href = next.href;
+    return;
+  }
+  const button = event.target.closest("button[data-action]");
   if (!button || button.disabled) return;
   button.disabled = true;
-  const status = document.querySelector("#sync-status");
+  const status = document.querySelector("#action-status");
   status.textContent = button.dataset.loading;
   try {
-    const endpoint = new URL("sync-rates" + location.search, location.href);
+    const endpoint = new URL(button.dataset.action + location.search, location.href);
     endpoint.searchParams.set("provider", button.dataset.provider);
     const response = await fetch(endpoint, {method: "POST", credentials: "omit",
-      headers: {"Content-Type": "text/plain;charset=UTF-8"}, body: button.dataset.sync});
+      headers: {"Content-Type": "text/plain;charset=UTF-8"}, body: button.dataset.token});
     if (!response.ok) {
       if (response.status === 409) status.textContent = button.dataset.busy;
       else throw new Error("sync failed");
@@ -29,7 +39,7 @@ document.addEventListener("click", async event => {
     const scroll = current.querySelector("nav").scrollTop;
     current.replaceWith(updated);
     updated.querySelector("nav").scrollTop = scroll;
-    updated.querySelector("button[data-sync]")?.focus({ preventScroll: true });
+    updated.querySelector("button[data-action='" + button.dataset.action + "']")?.focus({ preventScroll: true });
   } catch {
     status.textContent = button.dataset.error;
   } finally {
@@ -68,7 +78,7 @@ const styles = `
   .actions { justify-content: flex-start; margin-top: 16px; }
   .state { background: var(--selected); color: var(--accent); padding: 2px 8px; border-radius: 20px; font-size: 12px; white-space: nowrap; }
   .state.off { background: var(--idle); color: var(--sub); }
-  .address, .muted, #sync-status { color: var(--sub); font-size: 12px; }
+  .address, .muted, #action-status { color: var(--sub); font-size: 12px; }
   .address { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 10px; margin-top: 10px; }
   .address code, .models { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .section { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
@@ -90,16 +100,23 @@ const html = value => String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<
 const positive = value => Number.isFinite(value) && value > 0
 const rate = value => `${Number(value.toFixed(6))}×`
 
+function urlOrigin(value) {
+  try {
+    const url = new URL(value)
+    return ["http:", "https:"].includes(url.protocol) ? url.origin : ""
+  } catch { return "" }
+}
+
 function baseURLOf(p) {
-  for (const value of [p.chat, p.responses, p.anthropic, p.gemini, p.baseURL]) {
-    try {
-      const url = new URL(value)
-      if (!["http:", "https:"].includes(url.protocol)) continue
-      // Display the host; query strings, path tokens and userinfo stay private.
-      return url.origin
-    } catch { /* next endpoint */ }
-  }
-  return ""
+  return [p.chat, p.responses, p.anthropic, p.gemini, p.decide, p.mediaURL].map(urlOrigin).find(Boolean) || ""
+}
+
+function rosterOf(url) {
+  try {
+    const roster = JSON.parse(url.searchParams.get("roster"))
+    if (Array.isArray(roster)) return roster.filter(p => typeof p?.id === "string" && p.id && typeof p.name === "string")
+  } catch { /* The local configuration is the fallback. */ }
+  return null
 }
 
 export function rateOf(p, ref, reading) {
@@ -129,65 +146,101 @@ async function enabledModels() {
   }
 }
 
-export async function overviewPage(directory, url, { token, synced } = {}) {
+export async function overviewPage(directory, url, { token, outcome, httpStatus } = {}) {
   const chinese = url.searchParams.get("lang")?.startsWith("zh")
   const t = (zh, en) => chinese ? zh : en
   const title = t("供应商速览", "Provider overview")
   const theme = url.searchParams.get("theme")
   const mode = ["light", "dark"].includes(theme) ? theme : "light dark"
   const link = id => `?${html(new URLSearchParams({ provider: id, lang: chinese ? "zh" : "en", theme: mode }))}`
-  const providers = (await readProviders(directory)).filter(p => p?.id && p.key && !p.account && !p.hidden)
-  const active = providers.filter(p => !p.off)
-  const inactive = providers.filter(p => p.off)
+  const [stored, models] = await Promise.all([readProviders(directory), enabledModels()])
+  const known = billingOrigins(stored)
+  const roster = rosterOf(url)
+  const settings = new Map(stored.filter(p => p?.id).map(p => [p.id, p]))
+  const providers = roster
+    ? roster.map(({ id, name }) => ({ ...settings.get(id), id, name }))
+    : [...settings.values()].filter(p => !p.hidden && (baseURLOf(p) || p.key || p.account || models?.some(m => m.startsWith(`${p.id}/`))))
+  const active = providers.filter(p => !isOff(p))
+  const inactive = providers.filter(p => isOff(p))
   const p = providers.find(p => p.id === url.searchParams.get("provider")) || active[0] || inactive[0]
   const group = (list, label, open) => `<details${open ? " open" : ""}>
     <summary>${label} <span class="count">${list.length}</span></summary>
-    ${list.length ? list.map(v => `<a class="provider-link" href="${link(v.id)}"${v === p ? ' aria-current="page"' : ""}>${html(v.name || v.id)}</a>`).join("")
+    ${list.length ? list.map(v => `<a class="provider-link" data-overview-link href="${link(v.id)}"${v === p ? ' aria-current="page"' : ""}>${html(v.name || v.id)}</a>`).join("")
       : `<p class="muted">${t("无供应商", "No providers")}</p>`}
     </details>`
   const nav = `<nav aria-label="${t("供应商", "Providers")}">${group(active, t("启用", "Enabled"), true)}
-    ${group(inactive, t("停用", "Disabled"), Boolean(p?.off))}</nav>`
+    ${group(inactive, t("停用", "Disabled"), isOff(p))}</nav>`
   let body
   if (!p) {
     body = `<h1>${title}</h1><p class="muted note">${t("暂无供应商。", "No providers.")}</p>`
   } else {
-    const [models, cache] = await Promise.all([
-      p.off ? [] : enabledModels(),
-      readFile(path.join(directory, "key-rates.json"), "utf8").then(JSON.parse).catch(() => ({})),
-    ])
+    const off = isOff(p)
+    const cache = await readFile(path.join(directory, "key-rates.json"), "utf8").then(JSON.parse).catch(() => ({}))
     const prefix = `${p.id}/`
-    const ids = models ? models.filter(m => m.startsWith(prefix)).map(m => m.slice(prefix.length)) : p.noModels ? [] : p.models || []
-    const rates = keysOf(p).filter(k => !k.off).map(k => rateOf(p, k.ref, cache?.[`${p.id} ${k.ref}`]))
+    const ids = off ? [] : models ? models.filter(m => m.startsWith(prefix)).map(m => m.slice(prefix.length)) : p.noModels ? [] : p.models || []
+    const rates = keysOf(p).filter(k => !isOff(k)).map(k => rateOf(p, k.ref, cache?.[`${p.id} ${k.ref}`]))
     const cards = [...new Set(rates.map(r => {
       const label = {
-        key: t("专属价格倍率", "Dedicated price rate"),
+        key: t("Magpie 已保存的专属倍率", "Dedicated rate saved in Magpie"),
         relay: `${r.group} × ${r.topUp} × ${r.factor}`,
         provider: t("供应商价格倍率", "Provider price rate"),
         default: t("默认官方价", "Default list price"),
       }[r.source]
       return `<div class="rate-card"><dt class="muted">${label}</dt><dd class="value">${rate(r.base)}</dd></div>`
     }))].join("")
-    const sync = token && canSyncRates(p) ? `<button type="button" data-sync="${token}" data-provider="${html(p.id)}"
-      data-loading="${t("正在读取并保存倍率…", "Reading and saving rates…")}"
-      data-busy="${t("已有同步正在执行，请稍后重试。", "A sync is already running. Try again shortly.")}"
-      data-error="${t("同步未完成。请刷新查看已保存的倍率，再重试。", "Sync did not complete. Refresh to check saved rates before retrying.")}">
-      ${t("同步倍率", "Sync rates")}</button>` : ""
-    const status = synced === undefined ? "" : t("倍率已同步。", "Rates synced.")
+    const target = syncTarget(p, known)
+    const action = (id, label, loading, error) => `<button type="button" data-action="${id}" data-token="${token}" data-provider="${html(p.id)}"
+      data-loading="${loading}"
+      data-busy="${t("已有操作正在执行，请稍后重试。", "Another action is running. Try again shortly.")}"
+      data-error="${error}">${label}</button>`
+    const sync = token && target.origin ? action("sync-rates", t("同步倍率", "Sync rates"),
+      t("正在读取并保存倍率…", "Reading and saving rates…"),
+      t("同步未完成。请刷新查看已保存的倍率。", "Sync did not complete. Refresh to check saved rates.")) : ""
+    const syncNote = {
+      off: "",
+      "model-priced": t("本站按模型定价，尚无已核验的逐模型倍率。已保存的倍率仅代表 Magpie 当前估价设置。", "This relay prices models individually. Per-model rates are unverified; saved rates reflect Magpie’s current settings only."),
+      "no-key": t("没有可用于在线倍率查询的 API Key。", "No active API key for rate lookup."),
+      auth: t("使用自定义认证，暂不支持同步倍率。", "Rate sync does not support this provider’s custom authentication."),
+      unknown: t("尚未识别本站的在线倍率接口。", "No supported online rate endpoint is known for this provider."),
+    }[target.reason]
+    const status = {
+      synced: t("倍率已同步。", "Rates synced."),
+      configured: t("余额配置已保存到当前供应商。", "Balance settings saved to this provider."),
+      repaired: t("已修复当前供应商的余额配置。", "Balance settings repaired for this provider."),
+      unchanged: t("当前余额接口已可用。", "The current balance endpoint works."),
+      unsupported: [401, 403].includes(httpStatus)
+        ? t(`站点余额接口拒绝当前节点（HTTP ${httpStatus}），配置未改动。`, `The balance endpoint denied this provider (HTTP ${httpStatus}). Settings are unchanged.`)
+        : t("此节点未返回可用的余额数据，配置未改动。", "This provider did not return usable balance data. Settings are unchanged."),
+      "rate-rejected": t(`站点倍率接口拒绝当前节点（HTTP ${httpStatus}），配置未改动。`, `The rate endpoint denied this provider (HTTP ${httpStatus}). Settings are unchanged.`),
+      skipped: t("当前节点不支持自动修复，配置未改动。", "Automatic repair is unavailable. Settings are unchanged."),
+      conflicted: t("配置已变化，本次未保存。", "Settings changed before saving. Nothing was saved."),
+    }[outcome] || ""
     const address = baseURLOf(p)
-    body = `<div class="heading"><h1>${html(p.name || p.id)}</h1><span class="state${p.off ? " off" : ""}">${p.off ? t("停用", "Disabled") : t("启用", "Enabled")}</span></div>
+    const balanceOrigin = urlOrigin(p.balanceURL)
+    const method = String(p.balanceMethod || "").toUpperCase() === "POST" ? "POST" : "GET"
+    const complete = Boolean(p.balanceURL && p.balancePath)
+    const repairTarget = balanceRepairTarget(p)
+    const balance = complete
+      ? `${t("已配置", "Configured")}${balanceOrigin ? ` · ${method} <code>${html(balanceOrigin)}</code>` : ""}`
+      : p.balanceURL ? t("配置不完整", "Incomplete") : t("未配置", "Not configured")
+    const repair = token && !complete && !repairTarget ? action("repair-balance", t("修复余额配置", "Repair balance settings"),
+      t("正在检查当前节点的余额接口…", "Checking this provider’s balance endpoint…"),
+      t("余额配置未能保存。", "Could not save balance settings.")) : ""
+    body = `<div class="heading"><h1>${html(p.name || p.id)}</h1><span class="state${off ? " off" : ""}">${off ? t("停用", "Disabled") : t("启用", "Enabled")}</span></div>
       <dl class="address"><dt>ID</dt><dd><code>${html(p.id)}</code></dd>
-      ${address ? `<dt>${t("基础网址", "Base address")}</dt><dd><code>${html(address)}</code></dd>` : ""}</dl>
-      <div class="actions">${sync}<a href="${link(p.id)}">${t("刷新", "Refresh")}</a><span id="sync-status" role="status">${status}</span></div>
+      ${address ? `<dt>${t("基础网址", "Base address")}</dt><dd><code>${html(address)}</code></dd>` : ""}
+      <dt>${t("余额接口", "Balance endpoint")}</dt><dd>${balance}${!complete && repairTarget === "auth" ? ` · ${t("需按站点自定义认证配置", "Requires site-specific authentication")}` : ""}</dd></dl>
+      <div class="actions">${sync}${repair}<a data-overview-link href="${link(p.id)}">${t("刷新", "Refresh")}</a><span id="action-status" role="status">${status}</span></div>
       <section class="section"><h2>${t("基础计费倍率", "Base price rates")}</h2>
       ${cards ? `<dl class="rate-list">${cards}</dl>` : `<p class="muted">${t("暂无倍率。", "No rates to show.")}</p>`}
-      ${cards ? `<p class="muted note">${t("模型自定义价格、接口或时段规则可能另行影响费用。", "Custom model prices and endpoint or time rules may affect the estimate.")}</p>` : ""}</section>
-      <section class="section"><h2>${models ? t("启用模型", "Enabled models") : t("已配置模型（网关未确认）", "Configured models (gateway unverified)")} <span class="muted">· ${ids.length}</span></h2>
-      ${ids.length ? `<ul class="models">${ids.map(id => `<li>${html(id)}</li>`).join("")}</ul>` : `<p class="muted">${p.off ? t("供应商已停用。", "Provider is disabled.") : t("暂无模型可列出。", "No models to list.")}</p>`}</section>`
+      ${syncNote ? `<p class="muted note">${syncNote}</p>` : cards ? `<p class="muted note">${t("模型自定义价格、接口或时段规则可能另行影响费用。", "Custom model prices and endpoint or time rules may affect the estimate.")}</p>` : ""}</section>
+      <section class="section"><h2>${off || models ? t("启用模型", "Enabled models") : t("已配置模型（网关未确认）", "Configured models (gateway unverified)")} <span class="muted">· ${ids.length}</span></h2>
+      ${ids.length ? `<ul class="models">${ids.map(id => `<li>${html(id)}</li>`).join("")}</ul>` : `<p class="muted">${off ? t("供应商已停用。", "Provider is disabled.") : t("暂无模型可列出。", "No models to list.")}</p>`}</section>`
   }
   return `<!doctype html><html lang="${chinese ? "zh" : "en"}" data-theme="${mode}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles}</style><main data-overview>${nav}<article class="panel">${body}</article></main>${token ? `<script>${syncScript}</script>` : ""}</html>`
 }
 
-export function overviewHandler(directory, sync = syncRelayRates) {
+export function overviewHandler(directory, sync = syncRelayRates, repair = autoConfigureProviders) {
   // Sandboxed Magpie frames have an opaque origin. Require a token from
   // the read page before accepting a write, even if Origin is "null".
   const token = randomBytes(24).toString("hex")
@@ -207,7 +260,7 @@ export function overviewHandler(directory, sync = syncRelayRates) {
         return new Response("Could not read the provider list.", { status: 503, headers })
       }
     }
-    if (req.method !== "POST" || url.pathname !== "/sync-rates") return new Response(null, { status: 404 })
+    if (req.method !== "POST" || !["/sync-rates", "/repair-balance"].includes(url.pathname)) return new Response(null, { status: 404 })
     if (![null, "null", url.origin].includes(req.headers.get("Origin")) ||
         await readLimitedText(req).catch(() => "") !== token) return new Response(null, { status: 403 })
     headers["Access-Control-Allow-Origin"] = "null"
@@ -215,9 +268,25 @@ export function overviewHandler(directory, sync = syncRelayRates) {
     server?.timeout(req, 0)
     syncing = true
     try {
-      const { results } = await sync({ directory, ids: [url.searchParams.get("provider")], apply: true })
-      // Re-read the provider file after the native CLI saves it.
-      return new Response(await overviewPage(directory, url, { token, synced: results.length }), { headers })
+      const ids = [url.searchParams.get("provider")]
+      let outcome, httpStatus
+      if (url.pathname === "/sync-rates") {
+        try {
+          await sync({ directory, ids, apply: true })
+          outcome = "synced"
+        } catch (err) {
+          const denied = err.message?.match(/: HTTP (401|403)$/)
+          if (!denied) throw err
+          outcome = "rate-rejected"
+          httpStatus = Number(denied[1])
+        }
+      } else {
+        const result = await repair({ customDir: directory, ids })
+        if (!result.success) return new Response(null, { status: 503, headers })
+        outcome = result.results[0]?.status
+        httpStatus = result.results[0]?.httpStatus
+      }
+      return new Response(await overviewPage(directory, url, { token, outcome, httpStatus }), { headers })
     } catch {
       return new Response(null, { status: 503, headers })
     } finally {

@@ -147,6 +147,7 @@ export async function probe(provider, fetchFn = fetch, signal) {
   const { origin, cleanBase } = base
   const authHeader = { Authorization: `Bearer ${key.trim()}` }
   let sawUnsupportedUnlimited = false
+  let sub2apiAuthStatus
 
   // --------------------------------------------------------------------------
   // 探针 1：Sub2API (Wei-Shaw/sub2api)
@@ -164,6 +165,7 @@ export async function probe(provider, fetchFn = fetch, signal) {
   for (const url of sub2apiUrls) {
     if (signal?.aborted) return { detected: false, reason: "探测已取消" }
     const res = await probeGet(url, authHeader, fetchFn, signal)
+    if (res.status === 401 || res.status === 403) sub2apiAuthStatus = res.status
     if (res.ok && res.data) {
       const d = res.data
       const isSub2API =
@@ -297,7 +299,9 @@ export async function probe(provider, fetchFn = fetch, signal) {
     detected: false,
     reason: sawUnsupportedUnlimited
       ? "已发现无限额度标记，但没有可供 Magpie 原生余额解析的数值字段；同时未命中其他可用配额接口"
-      : "未能命中已知的专用配额接口 (已探测 Sub2API、New-API / One-API、LiteLLM)",
+      : sub2apiAuthStatus ? `Sub2API 余额候选接口拒绝当前节点 (HTTP ${sub2apiAuthStatus})`
+        : "未能命中已知的专用配额接口 (已探测 Sub2API、New-API / One-API、LiteLLM)",
+    ...(sub2apiAuthStatus && !sawUnsupportedUnlimited ? { httpStatus: sub2apiAuthStatus } : {}),
   }
   setCachedProbe(cacheKey, failResult, 60 * 1000)
   return failResult

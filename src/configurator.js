@@ -8,6 +8,7 @@ import path from "node:path"
 import os from "node:os"
 import crypto from "node:crypto"
 import { probe, extractBaseURL, readLimitedText, createRequestSignal } from "./detector.js"
+import { isOff } from "./rates.js"
 
 // Magpie 官方已内置专用探测逻辑的知名供应商 (官方硬编码支持，无需修补 BalanceURL)
 const BUILTIN_KNOWN_HOSTS = new Set([
@@ -25,7 +26,7 @@ const BUILTIN_KNOWN_HOSTS = new Set([
 ])
 
 function isThirdPartyProvider(provider) {
-  if (!provider || typeof provider.key !== "string") return false
+  if (!provider || provider.hidden || provider.account || typeof provider.key !== "string") return false
   const key = provider.key.trim()
   if (!key || key.startsWith("YOUR_") || key === "sk-...") return false
   const base = extractBaseURL(provider)
@@ -35,6 +36,17 @@ function isThirdPartyProvider(provider) {
   } catch {
     return false
   }
+}
+
+function hasCustomBalanceAuth(p) {
+  return Boolean(p.balanceToken || p.authHeader || p.accessKeyID || p.clientCert ||
+    Object.keys(p.headers || {}).length || Object.keys(p.keyBalanceAuth || {}).length)
+}
+
+export function balanceRepairTarget(p) {
+  if (!isThirdPartyProvider(p)) return "unsupported"
+  if (isOff(p)) return "off"
+  return hasCustomBalanceAuth(p) ? "auth" : null
 }
 
 export function getMagpieProvidersPath(customDir) {
@@ -274,8 +286,7 @@ export async function shouldConfigureProvider(
   if (!isThirdPartyProvider(p)) return false
 
   // 探针只支持 Magpie 默认 API Key 鉴权；自定义认证交由用户手工配置。
-  const hasCustomAuth = Boolean(p.balanceToken || (p.headers && Object.keys(p.headers).length > 0))
-  if (hasCustomAuth) return false
+  if (hasCustomBalanceAuth(p)) return false
 
   // 没有配置 BalanceURL
   if (!p.balanceURL || typeof p.balanceURL !== "string" || !p.balanceURL.trim()) {
@@ -297,6 +308,7 @@ export async function autoConfigureProviders(options = {}) {
     customDir,
     force = false,
     dryRun = false,
+    ids,
     fetchFn = fetch,
     signal,
   } = options
@@ -349,7 +361,11 @@ export async function autoConfigureProviders(options = {}) {
   const results = []
 
   // 并发池探测，限制并发数为 6
-  const queue = [...data.providers]
+  const requested = ids === undefined ? null : new Set(Array.isArray(ids) ? ids : [])
+  if (requested && (!requested.size || [...requested].some(id => typeof id !== "string" || !seenIds.has(id)))) {
+    return { success: false, error: "请指定已存在的供应商 ID", results }
+  }
+  const queue = requested ? data.providers.filter(p => requested.has(p?.id)) : [...data.providers]
   const CONCURRENCY = 6
 
   const worker = async () => {
@@ -357,7 +373,13 @@ export async function autoConfigureProviders(options = {}) {
       const provider = queue.shift()
       if (!provider || typeof provider !== "object" || Array.isArray(provider)) continue
       if (typeof provider.id !== "string" || !provider.id) continue
-      if (!isThirdPartyProvider(provider)) continue
+      if (requested) {
+        const reason = balanceRepairTarget(provider)
+        if (reason) {
+          results.push({ id: provider.id, name: provider.name || provider.id, status: "skipped", reason })
+          continue
+        }
+      } else if (!isThirdPartyProvider(provider)) continue
       if (duplicateIds.has(provider.id)) {
         results.push({
           id: provider.id,
@@ -378,6 +400,7 @@ export async function autoConfigureProviders(options = {}) {
       const providerName = provider.name || provider.id
 
       if (!needsConfig) {
+        if (requested) results.push({ id: provider.id, name: providerName, status: "unchanged" })
         continue
       }
 
@@ -408,13 +431,14 @@ export async function autoConfigureProviders(options = {}) {
           name: providerName,
           status: "unsupported",
           reason: probeRes.reason,
+          ...(probeRes.httpStatus ? { httpStatus: probeRes.httpStatus } : {}),
         })
       }
     }
   }
 
   await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, data.providers.length) }, () => worker())
+    Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker())
   )
 
   if (signal?.aborted) {
