@@ -12,13 +12,12 @@ async function main() {
     const { syncRelayRates } = await import("./src/rates.js")
     const result = await syncRelayRates({
       directory: path.dirname(getMagpieProvidersPath()), ids: args.slice(1).filter(arg => arg !== "--apply"),
-      apply: args.includes("--apply"),
     })
     console.log(JSON.stringify(result, null, 2))
     return
   }
   if (args.some(arg => !["--force", "-f", "--dry-run", "-d"].includes(arg))) {
-    console.error("用法：bun cli.js [--dry-run] [--force] 或 bun cli.js --sync-rates <供应商 ID...> [--apply]")
+    console.error("用法：bun cli.js [--dry-run] [--force] 或 bun cli.js --sync-rates <供应商 ID...>（只读）")
     process.exitCode = 1
     return
   }

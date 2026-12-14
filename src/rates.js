@@ -1,16 +1,10 @@
-import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
-import { promisify } from "node:util"
 import { readLimitedText } from "./detector.js"
 
-const exec = promisify(execFile)
 const BILLING = "/v1/sub2api/billing"
 const USAGE = "/v1/usage"
-// This relay prices models differently under the same Key. A group rate is
-// not a substitute for its model prices, regardless of the provider's name.
-const modelPricedHost = "iiiiitoken.com"
 
 export async function readProviders(directory) {
   const data = JSON.parse(await readFile(path.join(directory, "providers.json"), "utf8"))
@@ -19,10 +13,10 @@ export async function readProviders(directory) {
 }
 
 export function keysOf(provider) {
-  return [{ key: provider.key, name: provider.keyName }, ...(provider.keys || [])]
+  return [{ key: provider.key }, ...(provider.keys || [])]
     .filter(k => typeof k?.key === "string" && k.key && k.key === k.key.trim())
-    .map((k, i) => ({
-      ...k, label: k.name || `Key ${i + 1}`,
+    .map(k => ({
+      key: k.key, off: k.off, offUntil: k.offUntil,
       ref: createHash("sha256").update(k.key).digest("hex").slice(0, 10),
     }))
 }
@@ -58,13 +52,9 @@ export function billingOrigins(providers) {
   return new Set(providers.filter(p => p && !p.hidden).map(relayOrigin).filter(Boolean))
 }
 
-export function syncTarget(p, known = new Set()) {
+export function rateQueryTarget(p, known = new Set()) {
   if (!p || isOff(p) || p.hidden) return { reason: "off" }
   const origins = apiOrigins(p)
-  if (origins.some(origin => {
-    const host = new URL(origin).hostname
-    return host === modelPricedHost || host.endsWith(`.${modelPricedHost}`)
-  })) return { reason: "model-priced" }
   if (p.account || !keysOf(p).some(k => !isOff(k))) return { reason: "no-key" }
   if (p.balanceToken || p.authHeader || p.accessKeyID || p.clientCert ||
       Object.keys(p.headers || {}).length || Object.keys(p.keyBalanceAuth || {}).length) return { reason: "auth" }
@@ -79,17 +69,25 @@ export function readRelayRate(data) {
   if (data?.object !== "sub2api.key_billing" || data.schema_version !== 1 || data.billing_scope !== "token") {
     throw new Error("Not a supported Sub2API Key billing response")
   }
+  const multiplier = value => Number.isFinite(value) && value >= 0
+  const models = []
+  // Some relays extend the Key's response. Only display explicit model
+  // multipliers; the upstream schema does not promise this optional map.
+  const reported = data.model_rate_multipliers
+  if (reported && typeof reported === "object" && !Array.isArray(reported)) {
+    for (const [model, rate] of Object.entries(reported)) {
+      if (model.trim() && model === model.trim() && multiplier(rate)) models.push({ model, rate })
+    }
+  }
   const rate = data.resolved_rate_multiplier ?? data.group_rate_multiplier
-  if (data.peak_rate_enabled !== false || (data.effective_rate_multiplier != null && data.effective_rate_multiplier !== rate)) {
-    throw new Error("Time-dependent or adjusted rate cannot be saved as a fixed Key rate")
+  const groupRate = multiplier(rate) ? rate : null
+  if (groupRate === null && !models.length) {
+    throw new Error("Billing response has no usable multipliers")
   }
-  if (!Number.isFinite(rate) || rate <= 0 || rate > 1000 || Math.abs(rate * 1000 - Math.round(rate * 1000)) > 1e-6) {
-    throw new Error("Rate cannot be represented by Magpie’s fixed Key rate")
-  }
-  return rate
+  return { groupRate, models }
 }
 
-export async function syncRelayRates({ directory, ids, apply = false, fetchFn = fetch, signal }) {
+export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal }) {
   if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !/^[a-z0-9][a-z0-9_.-]*$/i.test(id))) {
     throw new Error("Name at least one provider by its exact ID")
   }
@@ -98,17 +96,16 @@ export async function syncRelayRates({ directory, ids, apply = false, fetchFn = 
   const selected = [...new Set(ids)].map(id => {
     const matches = providers.filter(p => p?.id === id)
     const p = matches[0]
-    const { origin, reason } = syncTarget(p, known)
+    const { origin, reason } = rateQueryTarget(p, known)
     if (matches.length !== 1 || !origin) {
-      throw new Error(`Provider ${id} does not support fixed Key rate sync${reason ? ` (${reason})` : ""}`)
+      throw new Error(`Provider ${id} does not support online rate lookup${reason ? ` (${reason})` : ""}`)
     }
     const keys = keysOf(p).filter(k => !isOff(k))
     return { p, origin, keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
   })
 
-  // Finish reading every selected key before saving any of them.
-  const plan = []
-  for (const { p, origin, keys } of selected) for (const k of keys) {
+  const results = []
+  for (const { p, origin, keys } of selected) for (const [i, k] of keys.entries()) {
     signal?.throwIfAborted()
     const timeout = AbortSignal.timeout(8000)
     const request = { method: "GET", redirect: "error", headers: { Authorization: `Bearer ${k.key}`, Accept: "application/json" },
@@ -125,32 +122,18 @@ export async function syncRelayRates({ directory, ids, apply = false, fetchFn = 
       rate = readRelayRate(data)
     } catch (err) {
       // Never include a URL, response body, or a transport exception here.
-      const reason = err.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Time-dependent or adjusted rate cannot be saved as a fixed Key rate|Rate cannot be represented by Magpie’s fixed Key rate)$/)?.[0] || "Billing query failed"
-      throw new Error(`${p.id} / ${k.label}: ${reason}`)
+      const reason = err.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Billing response has no usable multipliers)$/)?.[0] || "Billing query failed"
+      throw new Error(`${p.id} / #${i + 1}: ${reason}`)
     }
-    plan.push({ id: p.id, key: k.label, ref: k.ref, rate })
+    results.push({ id: p.id, slot: i + 1, ...rate })
   }
+  // Schema 1 reports a group coefficient, never proof of uniform model
+  // pricing. Even identical listed model rates cannot prove full coverage.
+  return { applied: false, reason: "uniform-key-rate-unverified", results }
+}
 
-  if (apply) {
-    signal?.throwIfAborted()
-    const { stdout } = await exec("magpie", ["data"], { timeout: 6000 })
-    const config = stdout.split(/\r?\n/).find(line => line.startsWith("files: "))?.slice(7)
-    if (!config || path.resolve(config) !== path.resolve(directory)) throw new Error("Magpie CLI is using a different configuration directory")
-    const current = await readProviders(directory)
-    if (selected.some(({ p }) => JSON.stringify(current.find(v => v?.id === p.id)) !== JSON.stringify(p))) {
-      throw new Error("Provider configuration changed during the query; retry")
-    }
-    const saved = []
-    for (const { id, key, ref, rate } of plan) {
-      try {
-        if (!signal?.aborted) {
-          await exec("magpie", ["provider", "key-rate", id, ref, String(rate)], { timeout: 10000 })
-          saved.push(`${id}/${key}`)
-          continue
-        }
-      } catch { /* report progress without printing CLI output */ }
-      throw new Error(`Could not save ${id}/${key}; saved: ${saved.join(", ") || "none"}`)
-    }
-  }
-  return { applied: apply, results: plan.map(({ id, key, rate }) => ({ id, key, rate })) }
+export async function syncRelayRates(options) {
+  // Backward-compatible CLI/tool call; model prices belong in the overview.
+  const reading = await queryRelayRates(options)
+  return { ...reading, results: reading.results.map(({ id, slot, groupRate }) => ({ id, slot, groupRate })) }
 }

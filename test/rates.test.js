@@ -1,5 +1,8 @@
 import { test, expect } from "bun:test"
-import { billingOrigins, readRelayRate, relayOrigin, syncTarget } from "../src/rates.js"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { billingOrigins, readRelayRate, relayOrigin, rateQueryTarget, syncRelayRates } from "../src/rates.js"
 import { rateOf } from "../src/overview.js"
 
 const billing = {
@@ -8,10 +11,11 @@ const billing = {
   effective_rate_multiplier: 0.12, peak_rate_enabled: false,
 }
 
-test("uses the rate resolved for this Key; never flattens peak rates or rounds unsupported rates", () => {
-  expect(readRelayRate(billing)).toBe(0.12)
-  expect(() => readRelayRate({ ...billing, peak_rate_enabled: true })).toThrow()
-  expect(() => readRelayRate({ ...billing, resolved_rate_multiplier: 0.1234, effective_rate_multiplier: 0.1234 })).toThrow()
+test("reads the group coefficient and explicit model rates without treating either as a fixed Key rate", () => {
+  expect(readRelayRate(billing)).toEqual({ groupRate: 0.12, models: [] })
+  expect(readRelayRate({ ...billing, peak_rate_enabled: true, effective_rate_multiplier: 0.9,
+    model_rate_multipliers: { first: 0.1234, second: 0, invalid: "0.2", negative: -1 } }))
+    .toEqual({ groupRate: 0.12, models: [{ model: "first", rate: 0.1234 }, { model: "second", rate: 0 }] })
   expect(() => readRelayRate({ ...billing, object: "other" })).toThrow()
 })
 
@@ -27,13 +31,30 @@ test("uses only a relay's own HTTPS origin and explains the native rate preceden
   expect(rateOf({}, "a")).toMatchObject({ base: 1, source: "default" })
 })
 
-test("same-origin relay nodes can sync without a balance URL; model-priced relays cannot write a Key-wide rate", () => {
+test("same-origin relay nodes can query rates without their own balance URL, regardless of the provider name", () => {
   const p = { key: "fixture", chat: "https://relay.example/v1" }
   const known = billingOrigins([{ ...p, balanceURL: "https://relay.example/v1/usage" }])
-  expect(syncTarget(p, known)).toEqual({ origin: "https://relay.example" })
-  expect(syncTarget({ ...p, chat: "https://other.relay.example/v1" }, known)).toEqual({ reason: "unknown" })
-  expect(syncTarget({ ...p, responses: "https://other.example/v1" }, known)).toEqual({ reason: "unknown" })
-  expect(syncTarget({ ...p, authHeader: "X-Key" }, known)).toEqual({ reason: "auth" })
-  expect(syncTarget({ ...p, id: "renamed", chat: "https://api.iiiiitoken.com/v1",
-    balanceURL: "https://api.iiiiitoken.com/v1/usage" }, known)).toEqual({ reason: "model-priced" })
+  expect(rateQueryTarget({ ...p, id: "renamed" }, known)).toEqual({ origin: "https://relay.example" })
+  expect(rateQueryTarget({ ...p, chat: "https://other.relay.example/v1" }, known)).toEqual({ reason: "unknown" })
+  expect(rateQueryTarget({ ...p, responses: "https://other.example/v1" }, known)).toEqual({ reason: "unknown" })
+  expect(rateQueryTarget({ ...p, authHeader: "X-Key" }, known)).toEqual({ reason: "auth" })
+})
+
+test("even legacy apply calls cannot save an unverified uniform rate", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "readonly-rates-"))
+  try {
+    const file = path.join(directory, "providers.json")
+    const before = JSON.stringify({ providers: [{
+      id: "relay", key: "fixture-key", chat: "https://relay.example/v1",
+      balanceURL: "https://relay.example/v1/usage", keyPriceRates: { existing: 0.6 },
+    }] })
+    await writeFile(file, before)
+    const result = await syncRelayRates({ directory, ids: ["relay"], apply: true,
+      fetchFn: () => Response.json({ ...billing, model_rate_multipliers: { first: 0.12, second: 0.12 } }) })
+    expect(result).toEqual({ applied: false, reason: "uniform-key-rate-unverified",
+      results: [{ id: "relay", slot: 1, groupRate: 0.12 }] })
+    expect(await readFile(file, "utf8")).toBe(before)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

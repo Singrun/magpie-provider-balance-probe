@@ -1,7 +1,7 @@
 import path from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { billingOrigins, isOff, readProviders, keysOf, relayOrigin, syncTarget, syncRelayRates } from "./rates.js"
+import { billingOrigins, isOff, readProviders, keysOf, relayOrigin, rateQueryTarget, queryRelayRates } from "./rates.js"
 import { readLimitedText } from "./detector.js"
 import { autoConfigureProviders, balanceRepairTarget } from "./configurator.js"
 
@@ -146,7 +146,7 @@ async function enabledModels() {
   }
 }
 
-export async function overviewPage(directory, url, { token, outcome, httpStatus } = {}) {
+export async function overviewPage(directory, url, { token, outcome, httpStatus, online = [] } = {}) {
   const chinese = url.searchParams.get("lang")?.startsWith("zh")
   const t = (zh, en) => chinese ? zh : en
   const title = t("供应商速览", "Provider overview")
@@ -188,23 +188,40 @@ export async function overviewPage(directory, url, { token, outcome, httpStatus 
       }[r.source]
       return `<div class="rate-card"><dt class="muted">${label}</dt><dd class="value">${rate(r.base)}</dd></div>`
     }))].join("")
-    const target = syncTarget(p, known)
+    const target = rateQueryTarget(p, known)
     const action = (id, label, loading, error) => `<button type="button" data-action="${id}" data-token="${token}" data-provider="${html(p.id)}"
       data-loading="${loading}"
       data-busy="${t("已有操作正在执行，请稍后重试。", "Another action is running. Try again shortly.")}"
       data-error="${error}">${label}</button>`
-    const sync = token && target.origin ? action("sync-rates", t("同步倍率", "Sync rates"),
-      t("正在读取并保存倍率…", "Reading and saving rates…"),
-      t("同步未完成。请刷新查看已保存的倍率。", "Sync did not complete. Refresh to check saved rates.")) : ""
-    const syncNote = {
+    const query = token && target.origin ? action("query-rates", t("查询在线倍率", "Check online rates"),
+      t("正在读取站点倍率…", "Reading rates from the relay…"),
+      t("未能读取站点倍率。", "Could not read online rates.")) : ""
+    const lookupNote = {
       off: "",
-      "model-priced": t("本站按模型定价，尚无已核验的逐模型倍率。已保存的倍率仅代表 Magpie 当前估价设置。", "This relay prices models individually. Per-model rates are unverified; saved rates reflect Magpie’s current settings only."),
       "no-key": t("没有可用于在线倍率查询的 API Key。", "No active API key for rate lookup."),
-      auth: t("使用自定义认证，暂不支持同步倍率。", "Rate sync does not support this provider’s custom authentication."),
+      auth: t("使用自定义认证，暂不支持查询在线倍率。", "Online rate lookup does not support this provider’s custom authentication."),
       unknown: t("尚未识别本站的在线倍率接口。", "No supported online rate endpoint is known for this provider."),
     }[target.reason]
+    const groupRates = new Set()
+    const modelRates = new Map()
+    const onlineRows = online.filter(row => row.id === p.id)
+    for (const row of onlineRows) {
+      if (row.groupRate !== null) groupRates.add(`${row.groupRate}×`)
+      for (const { model, rate: value } of row.models) {
+        if (!modelRates.has(model)) modelRates.set(model, new Set())
+        modelRates.get(model).add(`${value}×`)
+      }
+    }
+    const reported = onlineRows.length ? `<section class="section"><h2>${t("站点在线倍率", "Online relay rates")}</h2>
+      ${groupRates.size ? `<p>${t("分组倍率", "Group multiplier")}：${[...groupRates].join(" / ")}</p>` : ""}
+      ${modelRates.size
+        ? `<p class="muted note">${t("站点返回的逐模型倍率", "Per-model multipliers reported by the relay")}</p><ul class="models">${
+          [...modelRates].map(([model, values]) => `<li><code>${html(model)}</code> · ${[...values].join(" / ")}</li>`).join("")
+        }</ul>`
+        : `<p class="muted note">${t("站点未提供逐模型倍率，无法确认同一倍率适用于所有模型。", "The relay did not report per-model multipliers; a uniform rate could not be verified.")}</p>`}
+      </section>` : ""
     const status = {
-      synced: t("倍率已同步。", "Rates synced."),
+      queried: t("已读取倍率，未更改 Magpie 配置。", "Online rates read. Magpie settings are unchanged."),
       configured: t("余额配置已保存到当前供应商。", "Balance settings saved to this provider."),
       repaired: t("已修复当前供应商的余额配置。", "Balance settings repaired for this provider."),
       unchanged: t("当前余额接口已可用。", "The current balance endpoint works."),
@@ -230,17 +247,18 @@ export async function overviewPage(directory, url, { token, outcome, httpStatus 
       <dl class="address"><dt>ID</dt><dd><code>${html(p.id)}</code></dd>
       ${address ? `<dt>${t("基础网址", "Base address")}</dt><dd><code>${html(address)}</code></dd>` : ""}
       <dt>${t("余额接口", "Balance endpoint")}</dt><dd>${balance}${!complete && repairTarget === "auth" ? ` · ${t("需按站点自定义认证配置", "Requires site-specific authentication")}` : ""}</dd></dl>
-      <div class="actions">${sync}${repair}<a data-overview-link href="${link(p.id)}">${t("刷新", "Refresh")}</a><span id="action-status" role="status">${status}</span></div>
-      <section class="section"><h2>${t("基础计费倍率", "Base price rates")}</h2>
+      <div class="actions">${query}${repair}<a data-overview-link href="${link(p.id)}">${t("刷新", "Refresh")}</a><span id="action-status" role="status">${status}</span></div>
+      ${reported}
+      <section class="section"><h2>${t("Magpie 当前估价倍率", "Current Magpie estimate rates")}</h2>
       ${cards ? `<dl class="rate-list">${cards}</dl>` : `<p class="muted">${t("暂无倍率。", "No rates to show.")}</p>`}
-      ${syncNote ? `<p class="muted note">${syncNote}</p>` : cards ? `<p class="muted note">${t("模型自定义价格、接口或时段规则可能另行影响费用。", "Custom model prices and endpoint or time rules may affect the estimate.")}</p>` : ""}</section>
+      ${lookupNote ? `<p class="muted note">${lookupNote}</p>` : cards ? `<p class="muted note">${t("模型自定义价格、接口或时段规则可能另行影响费用。", "Custom model prices and endpoint or time rules may affect the estimate.")}</p>` : ""}</section>
       <section class="section"><h2>${off || models ? t("启用模型", "Enabled models") : t("已配置模型（网关未确认）", "Configured models (gateway unverified)")} <span class="muted">· ${ids.length}</span></h2>
       ${ids.length ? `<ul class="models">${ids.map(id => `<li>${html(id)}</li>`).join("")}</ul>` : `<p class="muted">${off ? t("供应商已停用。", "Provider is disabled.") : t("暂无模型可列出。", "No models to list.")}</p>`}</section>`
   }
   return `<!doctype html><html lang="${chinese ? "zh" : "en"}" data-theme="${mode}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles}</style><main data-overview>${nav}<article class="panel">${body}</article></main>${token ? `<script>${syncScript}</script>` : ""}</html>`
 }
 
-export function overviewHandler(directory, sync = syncRelayRates, repair = autoConfigureProviders) {
+export function overviewHandler(directory, lookup = queryRelayRates, repair = autoConfigureProviders) {
   // Sandboxed Magpie frames have an opaque origin. Require a token from
   // the read page before accepting a write, even if Origin is "null".
   const token = randomBytes(24).toString("hex")
@@ -260,7 +278,7 @@ export function overviewHandler(directory, sync = syncRelayRates, repair = autoC
         return new Response("Could not read the provider list.", { status: 503, headers })
       }
     }
-    if (req.method !== "POST" || !["/sync-rates", "/repair-balance"].includes(url.pathname)) return new Response(null, { status: 404 })
+    if (req.method !== "POST" || !["/query-rates", "/repair-balance"].includes(url.pathname)) return new Response(null, { status: 404 })
     if (![null, "null", url.origin].includes(req.headers.get("Origin")) ||
         await readLimitedText(req).catch(() => "") !== token) return new Response(null, { status: 403 })
     headers["Access-Control-Allow-Origin"] = "null"
@@ -269,11 +287,12 @@ export function overviewHandler(directory, sync = syncRelayRates, repair = autoC
     syncing = true
     try {
       const ids = [url.searchParams.get("provider")]
-      let outcome, httpStatus
-      if (url.pathname === "/sync-rates") {
+      let outcome, httpStatus, online
+      if (url.pathname === "/query-rates") {
         try {
-          await sync({ directory, ids, apply: true })
-          outcome = "synced"
+          const { results } = await lookup({ directory, ids })
+          online = results
+          outcome = "queried"
         } catch (err) {
           const denied = err.message?.match(/: HTTP (401|403)$/)
           if (!denied) throw err
@@ -286,7 +305,7 @@ export function overviewHandler(directory, sync = syncRelayRates, repair = autoC
         outcome = result.results[0]?.status
         httpStatus = result.results[0]?.httpStatus
       }
-      return new Response(await overviewPage(directory, url, { token, outcome, httpStatus }), { headers })
+      return new Response(await overviewPage(directory, url, { token, outcome, httpStatus, online }), { headers })
     } catch {
       return new Response(null, { status: 503, headers })
     } finally {

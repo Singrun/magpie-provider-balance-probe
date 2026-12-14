@@ -13,19 +13,19 @@ const ProviderBalanceProbePlugin = async (input, options) => {
   return {
     tool: {
       sync_provider_group_rates: {
-        description: "读取指定 Sub2API 供应商的在线倍率；apply=true 时保存为 Magpie 原生 Key 专属价格倍率",
+        description: "只读查询指定 Sub2API 供应商的分组倍率；逐模型倍率在供应商速览查看",
         args: {
           type: "object",
           properties: {
             providers: { type: "array", items: { type: "string" }, minItems: 1 },
-            apply: { type: "boolean", default: false },
+            apply: { type: "boolean", default: false, description: "兼容旧调用；现有接口无法确认整把 Key 的统一计价，因此不写入" },
           },
           required: ["providers"],
         },
         async execute(args, ctx) {
           const { syncRelayRates } = await import("./src/rates.js")
           return JSON.stringify(await syncRelayRates({
-            directory: input.directory, ids: args.providers, apply: args.apply === true, signal: ctx?.abort,
+            directory: input.directory, ids: args.providers, signal: ctx?.abort,
           }))
         },
       },

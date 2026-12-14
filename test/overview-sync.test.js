@@ -1,41 +1,41 @@
 import { test, expect } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { keysOf } from "../src/rates.js"
+import { keysOf, queryRelayRates } from "../src/rates.js"
 import { overviewHandler } from "../src/overview.js"
 
-test("only a deliberate POST from the overview syncs the selected provider and re-reads the saved rate", async () => {
+test("online model multipliers are displayed only after lookup and do not change the saved estimate", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "overview-sync-"))
   try {
     const p = { id: "relay", name: "Relay", key: "fixture-key", keyName: "private label", off: false,
       chat: "https://relay.example/v1", balanceURL: "https://relay.example/v1/usage", topUpRate: 0.07 }
+    p.keyPriceRates = { [keysOf(p)[0].ref]: 0.28 }
     const b = { ...p, id: "disabled", name: "Disabled relay", off: true }
     const file = path.join(directory, "providers.json")
-    const save = () => writeFile(file, JSON.stringify({ providers: [p, b] }))
-    await save()
+    const original = JSON.stringify({ providers: [p, b] })
+    await writeFile(file, original)
     let calls = 0
-    const handler = overviewHandler(directory, async options => {
+    const handler = overviewHandler(directory, options => queryRelayRates({ ...options, fetchFn: (_, request) => {
+      expect(request.headers.Authorization).toBe(`Bearer ${p.key}`)
       calls++
-      expect(options).toEqual({ directory, ids: ["relay"], apply: true })
-      p.keyPriceRates = { [keysOf(p)[0].ref]: 0.28 }
-      await save()
-      return { results: [{ rate: 0.28 }] }
-    })
+      const data = { object: "sub2api.key_billing", schema_version: 1, billing_scope: "token", group_rate_multiplier: 0.2 }
+      return Response.json(calls === 1 ? { ...data, model_rate_multipliers: { "model-a": 0.1, "<model-b>": 0.5 } } : data)
+    } }))
     const base = "http://127.0.0.1:3497"
     const render = id => handler(new Request(`${base}/?provider=${id}&lang=zh`)).then(r => r.text())
     const page = await render("relay")
-    const token = page.match(/data-action="sync-rates" data-token="([a-f0-9]+)"/)?.[1]
+    const token = page.match(/data-action="query-rates" data-token="([a-f0-9]+)"/)?.[1]
     expect(token).toBeTruthy()
     expect(page).not.toContain(p.key)
     expect(page).not.toContain(p.keyName)
     expect(page).toContain("<code>https://relay.example</code>")
     expect(page).toContain("<details open>")
     expect(page).toContain("<details>")
-    expect(await render("disabled")).not.toContain('data-action="sync-rates"')
+    expect(await render("disabled")).not.toContain('data-action="query-rates"')
     const defaultPage = await handler(new Request(`${base}/?lang=zh`)).then(r => r.text())
     expect(defaultPage).toContain('data-provider="relay"')
-    const post = (body, origin) => handler(new Request(`${base}/sync-rates?provider=relay&lang=zh`, {
+    const post = (body, origin) => handler(new Request(`${base}/query-rates?provider=relay&lang=zh`, {
       method: "POST", body, headers: { Origin: origin },
     }))
     expect((await post("invalid", "null")).status).toBe(403)
@@ -44,9 +44,17 @@ test("only a deliberate POST from the overview syncs the selected provider and r
     const response = await post(token, "null")
     expect(response.status).toBe(200)
     const updated = await response.text()
-    expect(updated).toContain("倍率已同步。")
+    expect(updated).toContain("已读取倍率，未更改 Magpie 配置。")
+    expect(updated).toContain("分组倍率：0.2×")
+    expect(updated).toContain("<code>model-a</code> · 0.1×")
+    expect(updated).toContain("<code>&lt;model-b&gt;</code> · 0.5×")
     expect(updated).toContain('<dd class="value">0.28×</dd>')
     expect(calls).toBe(1)
+    expect(await render("relay")).not.toContain("model-a")
+    const groupOnly = await post(token, "null").then(r => r.text())
+    expect(groupOnly).toContain("无法确认同一倍率适用于所有模型")
+    expect(groupOnly).not.toContain("model-a")
+    expect(await readFile(file, "utf8")).toBe(original)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
