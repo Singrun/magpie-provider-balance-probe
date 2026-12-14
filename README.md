@@ -4,7 +4,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/Singrun/magpie-provider-balance-probe?include_prereleases)](https://github.com/Singrun/magpie-provider-balance-probe/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Magpie 插件，用来识别受支持的第三方 API 中转平台余额接口，并将识别结果写入 Magpie 原生 Provider 余额配置。余额仍由 Magpie 自己读取和展示。
+配置和修复受支持的第三方 API 中转站余额接口，让 Magpie 在原生界面读取并显示余额。**计费倍率仅供查询，不写入供应商配置。**
 
 探测规则覆盖下文列出的接口和响应结构；不同版本或经过修改的平台实例可能无法识别。
 
@@ -13,10 +13,8 @@ Magpie 插件，用来识别受支持的第三方 API 中转平台余额接口�
 - 探测 Sub2API、New-API / One-API 和 LiteLLM 的已知余额接口。
 - 为识别成功的 Provider 补全或修复 `BalanceURL`、`BalancePath` 和 `BalanceMethod`。
 - 检查已配置余额接口是否可用；失效时尝试识别并修复。
-- 按需读取 Sub2API Key 的在线分组倍率，并展示站点明确提供的逐模型倍率。
+- 在供应商速览中只读查询 Sub2API 的分组倍率，以及站点明确提供的逐模型倍率。
 - 在侧栏查看供应商的模型和基础估价倍率。
-
-探针确认接口结构后写入 Magpie 原生余额字段，之后由 Magpie 原生余额功能读取和展示余额。
 
 ## 安装
 
@@ -84,7 +82,7 @@ CLI 读取当前用户 Magpie 配置目录中的 `providers.json`。建议先运
 bun cli.js --sync-rates kiro-low kiro-high
 ```
 
-这两个入口返回分组倍率和写回状态。旧调用的 `apply: true` 或 `--apply` 也不会写入；逐模型倍率在速览查看。
+这两个入口只返回分组倍率和查询状态；逐模型倍率在速览查看。
 
 从 `0.0.6` 或更早版本升级时，原有 Key 专属价格倍率继续参与 Magpie 估价。旧版写入和手动填写使用同一个原生字段；如需撤销旧值，请在 Magpie 中核对具体 Key 后恢复成原值，或在此前没有专属倍率时恢复为默认继承。
 
