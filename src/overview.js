@@ -86,8 +86,12 @@ const styles = `
   .rate-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
   .value { font-size: 22px; font-variant-numeric: tabular-nums; font-weight: 700; line-height: 1.25; }
   .note { margin-top: 8px; }
+  .key-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 4px; }
+  .rate-state { color: var(--sub); background: var(--idle); padding: 1px 7px; border-radius: 5px; font-size: 12px; }
   .key-result + .key-result { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
   .key-result p + p, .key-result .models { margin-top: 6px; }
+  .model-rates { margin-top: 6px; }
+  .model-rates summary { width: fit-content; padding: 0; }
   .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); list-style: none; padding: 0; gap: 6px; font-size: 12px; }
   .models li { padding: 5px 8px; border-radius: 5px; background: var(--idle); }
   button { border: 0; background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 650; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
@@ -208,22 +212,34 @@ export async function overviewPage(directory, url, { token, outcome, httpStatus,
       unknown: t("尚未识别本站的在线倍率接口。", "No supported online rate endpoint is known for this provider."),
     }[target.reason]
     const onlineRows = online.filter(row => row.id === p.id)
-    const describe = row => {
-      if (row.variesByModel && row.variesWithTime) return t("倍率随模型和时段变化。", "Multipliers vary by model and time.")
-      if (row.variesByModel) return t("同一把 Key 的模型倍率不同。", "This key has different multipliers across models.")
-      if (row.variesWithTime) return t("站点启用了时段倍率，不能按固定倍率计算。", "The relay uses time-based pricing; a fixed multiplier does not apply.")
-      if (row.models.length) return t("站点未确认这些倍率覆盖该 Key 的所有模型。", "The relay has not confirmed that the reported multipliers cover every model for this key.")
-      return t("站点未提供逐模型倍率，无法确认同一倍率适用于所有模型。", "The relay did not report per-model multipliers; a uniform rate could not be verified.")
+    const rateStates = {
+      uniform: t("已确认统一", "Confirmed uniform"),
+      "by-model": t("按模型变化", "Varies by model"),
+      "by-time": t("按时段变化", "Varies by time"),
+      "model-and-time": t("按模型和时段变化", "Varies by model and time"),
+      "group-only": t("仅查到分组倍率", "Group multiplier only"),
+      "partial-models": t("模型覆盖范围未确认", "Model coverage unverified"),
+      failed: t("查询失败", "Lookup failed"),
     }
     const reported = onlineRows.length ? `<section class="section"><h2>${t("站点在线倍率", "Online relay rates")}</h2>
       ${onlineRows.map(row => {
-        const slot = onlineRows.length > 1 ? `<p><strong>${slotLabel(row.slot)}</strong></p>` : ""
+        const heading = `<div class="key-heading">${keys.length > 1 ? `<strong>${slotLabel(row.slot)}</strong>` : ""}
+          <span class="rate-state">${rateStates[row.status]}</span></div>`
         const code = row.error?.match(/^HTTP (\d{3})$/)?.[1]
-        if (row.error) return `<div class="key-result">${slot}<p class="muted">${t("倍率查询未成功", "Rate lookup failed")}${code ? ` · HTTP ${code}` : ""}。</p></div>`
-        return `<div class="key-result">${slot}
-          ${row.groupRate !== null ? `<p>${t("分组倍率", "Group multiplier")}：${row.groupRate}×</p>` : ""}
-          ${row.models.length ? `<ul class="models">${row.models.map(({ model, rate }) => `<li><code>${html(model)}</code> · ${rate}×</li>`).join("")}</ul>` : ""}
-          <p class="muted">${describe(row)}</p></div>`
+        if (row.error) {
+          const reason = code ? `HTTP ${code}`
+            : row.error === "Billing query timed out" ? t("站点响应超时", "Relay timed out")
+            : t("未收到可识别的倍率数据", "No supported rate data received")
+          return `<div class="key-result">${heading}<p class="muted">${reason}</p></div>`
+        }
+        const models = row.models.length ? `<ul class="models">${row.models.map(({ model, rate }) => `<li><code>${html(model)}</code> · ${rate}×</li>`).join("")}</ul>` : ""
+        return `<div class="key-result">${heading}
+          ${row.status === "uniform" ? `<p>${t("全部模型", "All models")}：<strong>${row.uniformRate}×</strong></p>` : ""}
+          ${row.groupRate !== null && row.groupRate !== row.uniformRate ? `<p>${t("分组倍率", "Group multiplier")}：${row.groupRate}×</p>` : ""}
+          ${row.status === "group-only" ? `<p class="muted">${t("未提供逐模型倍率，无法确认适用于全部模型。", "Per-model rates were not provided; coverage is unverified.")}</p>` : ""}
+          ${models && (row.status === "uniform" || row.models.length > 6)
+            ? `<details class="model-rates"><summary>${t("逐模型明细", "Model details")} · ${row.models.length}</summary>${models}</details>` : models}
+          </div>`
       }).join("")}
       </section>` : ""
     const status = {

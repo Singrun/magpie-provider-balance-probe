@@ -53,22 +53,66 @@ test("separates different Keys from different model rates within one Key, with i
     expect(response.status).toBe(200)
     const updated = await response.text()
     expect(updated).toContain("部分 Key 未能读取")
-    const [first, third, fourth] = [...updated.matchAll(/<div class="key-result">([\s\S]*?)<\/div>/g)].map(m => m[1])
+    const [first, third, fourth] = updated.split('<div class="key-result">').slice(1)
     expect(first).toContain("第 1 把 Key")
     expect(first).toContain("分组倍率：0.2×")
     expect(first).toContain("<code>model-a</code> · 0.1×")
     expect(first).toContain("<code>&lt;model-b&gt;</code> · 0.5×")
-    expect(first).toContain("同一把 Key 的模型倍率不同")
+    expect(first).toContain("按模型变化")
     expect(third).toContain("第 3 把 Key")
+    expect(third).toContain("查询失败")
     expect(third).toContain("HTTP 403")
     expect(fourth).toContain("第 4 把 Key")
     expect(fourth).toContain("分组倍率：0.3×")
     expect(fourth).toContain("<code>model-a</code> · 0.4×")
-    expect(fourth).toContain("站点未确认这些倍率覆盖该 Key 的所有模型")
+    expect(fourth).toContain("模型覆盖范围未确认")
     expect(updated.match(/<dd class="value">0\.28×<\/dd>/g)).toHaveLength(2)
     expect(updated).not.toMatch(/fixture-|private label|hidden second|第 2 把 Key|第 5 把 Key/)
     expect(calls).toEqual(["Bearer fixture-key", "Bearer fixture-denied", "Bearer fixture-second"])
     expect(await render("relay")).not.toContain("model-a")
+    expect(await readFile(file, "utf8")).toBe(original)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("single-Key overview distinguishes uniform, group-only and time-dependent online rates", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "overview-single-rate-"))
+  try {
+    const file = path.join(directory, "providers.json")
+    const original = JSON.stringify({ providers: [{
+      id: "relay", key: "fixture-single", chat: "https://relay.example/v1",
+      balanceURL: "https://relay.example/v1/usage", balancePath: "$remaining",
+    }] })
+    await writeFile(file, original)
+    const data = { object: "sub2api.key_billing", schema_version: 1, billing_scope: "token",
+      group_rate_multiplier: 0.2, peak_rate_enabled: false }
+    const uniform = { ...data, model_rate_scope: "all_key_models_fixed",
+      model_rate_multipliers: { "model-a": 0.2, "model-b": 0.2 } }
+    const upstream = [data, uniform, { ...uniform, peak_rate_enabled: true }, {
+      ...uniform, peak_rate_enabled: true, model_rate_multipliers: { "model-a": 0.2, "model-b": 0.4 },
+    }]
+    const handler = overviewHandler(directory, options => queryRelayRates({
+      ...options, fetchFn: () => Response.json(upstream.shift()),
+    }))
+    const root = "http://127.0.0.1:3497"
+    const query = "?lang=zh&provider=relay"
+    const initial = await handler(new Request(`${root}/${query}`)).then(r => r.text())
+    const token = initial.match(/data-action="query-rates" data-token="([a-f0-9]+)"/)?.[1]
+    expect(token).toBeTruthy()
+    for (const [status, detail] of [
+      ["仅查到分组倍率", "分组倍率：0.2×"],
+      ["已确认统一", "全部模型：<strong>0.2×</strong>"],
+      ["按时段变化", "分组倍率：0.2×"],
+      ["按模型和时段变化", "<code>model-b</code> · 0.4×"],
+    ]) {
+      const response = await handler(new Request(`${root}/query-rates${query}`, { method: "POST", body: token }))
+      expect(response.status).toBe(200)
+      const page = await response.text()
+      expect(page).toContain(`<span class="rate-state">${status}</span>`)
+      expect(page).toContain(detail)
+      expect(page).not.toContain("第 1 把 Key")
+    }
     expect(await readFile(file, "utf8")).toBe(original)
   } finally {
     await rm(directory, { recursive: true, force: true })

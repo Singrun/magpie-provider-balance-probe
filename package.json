@@ -1,6 +1,6 @@
 {
   "name": "magpie-provider-balance-probe",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "description": "Configures and repairs supported third-party balance endpoints for Magpie’s native balance display. Rate lookup is read-only.",
   "keywords": [
     "magpie",

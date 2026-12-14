@@ -12,11 +12,23 @@ const billing = {
 }
 
 test("reads the group coefficient and explicit model rates without treating either as a fixed Key rate", () => {
-  expect(readRelayRate(billing)).toEqual({ groupRate: 0.12, models: [] })
+  expect(readRelayRate(billing)).toMatchObject({ groupRate: 0.12, models: [], status: "group-only" })
   expect(readRelayRate({ ...billing, peak_rate_enabled: true, effective_rate_multiplier: 0.9,
     model_rate_multipliers: { first: 0.1234, second: 0, invalid: "0.2", negative: -1 } }))
-    .toEqual({ groupRate: 0.12, models: [{ model: "first", rate: 0.1234 }, { model: "second", rate: 0 }] })
+    .toMatchObject({ groupRate: 0.12, status: "model-and-time",
+      models: [{ model: "first", rate: 0.1234 }, { model: "second", rate: 0 }] })
   expect(() => readRelayRate({ ...billing, object: "other" })).toThrow()
+})
+
+test("uniform status requires explicit complete fixed model coverage and a valid response", () => {
+  const declared = { ...billing, model_rate_scope: "all_key_models_fixed",
+    model_rate_multipliers: { first: 0.12, second: 0.12 } }
+  expect(readRelayRate(declared)).toMatchObject({ status: "uniform", uniformRate: 0.12 })
+  expect(readRelayRate({ ...declared, model_rate_scope: undefined }).status).toBe("partial-models")
+  expect(readRelayRate({ ...declared, peak_rate_enabled: undefined }).status).toBe("partial-models")
+  expect(readRelayRate({ ...declared, effective_rate_multiplier: 0.3 }).status).toBe("partial-models")
+  expect(readRelayRate({ ...declared, model_rate_multipliers: { first: 0.12, second: null } }).status).toBe("partial-models")
+  expect(readRelayRate({ ...declared, model_rate_multipliers: {} }).status).toBe("group-only")
 })
 
 test("uses only a relay's own HTTPS origin and explains the native rate precedence", () => {
@@ -51,8 +63,8 @@ test("even legacy apply calls cannot save an unverified uniform rate", async () 
     await writeFile(file, before)
     const result = await syncRelayRates({ directory, ids: ["relay"], apply: true,
       fetchFn: () => Response.json({ ...billing, model_rate_multipliers: { first: 0.12, second: 0.12 } }) })
-    expect(result).toEqual({ applied: false, reason: "uniform-key-rate-unverified",
-      results: [{ id: "relay", slot: 1, groupRate: 0.12, variesByModel: false, variesWithTime: false }] })
+    expect(result).toEqual({ applied: false, reason: "read-only",
+      results: [{ id: "relay", slot: 1, groupRate: 0.12, status: "partial-models", variesByModel: false, variesWithTime: false }] })
     expect(await readFile(file, "utf8")).toBe(before)
   } finally {
     await rm(directory, { recursive: true, force: true })

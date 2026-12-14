@@ -93,7 +93,22 @@ export function readRelayRate(data) {
   if (groupRate === null && !models.length) {
     throw new Error("Billing response has no usable multipliers")
   }
-  return { groupRate, models }
+  const distinct = new Set(models.map(({ rate }) => rate))
+  const variesByModel = distinct.size > 1
+  const variesWithTime = data.peak_rate_enabled === true
+  // Relay extension: every model available to this Key has a fixed
+  // effective rate in the map. Standard Sub2API makes no such claim.
+  const fixed = data.model_rate_scope === "all_key_models_fixed" &&
+    data.peak_rate_enabled === false && distinct.size === 1 &&
+    models.length === Object.keys(reported).length &&
+    (data.effective_rate_multiplier == null || data.effective_rate_multiplier === groupRate)
+  const status = variesByModel && variesWithTime ? "model-and-time"
+    : variesByModel ? "by-model"
+    : variesWithTime ? "by-time"
+    : fixed ? "uniform"
+    : models.length ? "partial-models" : "group-only"
+  return { groupRate, models, status, variesByModel, variesWithTime,
+    ...(fixed ? { uniformRate: models[0].rate } : {}) }
 }
 
 export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal }) {
@@ -127,20 +142,16 @@ export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal 
       }
       let data
       try { data = JSON.parse(await readLimitedText(response)) } catch { throw new Error("Invalid billing response") }
-      const reading = readRelayRate(data)
-      const variesByModel = new Set(reading.models.map(({ rate }) => rate)).size > 1
-      const variesWithTime = data.peak_rate_enabled === true
-      results.push({ ...identity, ...reading, variesByModel, variesWithTime })
+      results.push({ ...identity, ...readRelayRate(data) })
     } catch (err) {
       signal?.throwIfAborted()
       // Never include a URL, response body, or a transport exception here.
-      const reason = err?.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Billing response has no usable multipliers)$/)?.[0] || "Billing query failed"
-      results.push({ ...identity, error: reason })
+      const reason = timeout.aborted ? "Billing query timed out"
+        : err?.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Billing response has no usable multipliers)$/)?.[0] || "Billing query failed"
+      results.push({ ...identity, status: "failed", error: reason })
     }
   }
-  // Schema 1 reports a group coefficient, never proof of uniform model
-  // pricing. Even identical listed model rates cannot prove full coverage.
-  return { applied: false, reason: "uniform-key-rate-unverified", results }
+  return { applied: false, reason: "read-only", results }
 }
 
 export async function syncRelayRates(options) {
