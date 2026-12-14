@@ -1,7 +1,7 @@
 import path from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { billingOrigins, isOff, readProviders, keysOf, relayOrigin, rateQueryTarget, queryRelayRates } from "./rates.js"
+import { activeKeys, billingOrigins, isOff, readProviders, relayOrigin, rateQueryTarget, queryRelayRates } from "./rates.js"
 import { readLimitedText } from "./detector.js"
 import { autoConfigureProviders, balanceRepairTarget } from "./configurator.js"
 
@@ -86,6 +86,8 @@ const styles = `
   .rate-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
   .value { font-size: 22px; font-variant-numeric: tabular-nums; font-weight: 700; line-height: 1.25; }
   .note { margin-top: 8px; }
+  .key-result + .key-result { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+  .key-result p + p, .key-result .models { margin-top: 6px; }
   .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); list-style: none; padding: 0; gap: 6px; font-size: 12px; }
   .models li { padding: 5px 8px; border-radius: 5px; background: var(--idle); }
   button { border: 0; background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 650; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
@@ -178,16 +180,19 @@ export async function overviewPage(directory, url, { token, outcome, httpStatus,
     const cache = await readFile(path.join(directory, "key-rates.json"), "utf8").then(JSON.parse).catch(() => ({}))
     const prefix = `${p.id}/`
     const ids = off ? [] : models ? models.filter(m => m.startsWith(prefix)).map(m => m.slice(prefix.length)) : p.noModels ? [] : p.models || []
-    const rates = keysOf(p).filter(k => !isOff(k)).map(k => rateOf(p, k.ref, cache?.[`${p.id} ${k.ref}`]))
-    const cards = [...new Set(rates.map(r => {
+    const keys = activeKeys(p)
+    const showSlots = keys.length > 1
+    const slotLabel = slot => t(`第 ${slot} 把 Key`, `Key ${slot}`)
+    const cards = keys.map(k => {
+      const r = rateOf(p, k.ref, cache?.[`${p.id} ${k.ref}`])
       const label = {
         key: t("Magpie 已保存的专属倍率", "Dedicated rate saved in Magpie"),
         relay: `${r.group} × ${r.topUp} × ${r.factor}`,
         provider: t("供应商价格倍率", "Provider price rate"),
         default: t("默认官方价", "Default list price"),
       }[r.source]
-      return `<div class="rate-card"><dt class="muted">${label}</dt><dd class="value">${rate(r.base)}</dd></div>`
-    }))].join("")
+      return `<div class="rate-card"><dt class="muted">${showSlots ? `${slotLabel(k.slot)} · ` : ""}${label}</dt><dd class="value">${rate(r.base)}</dd></div>`
+    }).join("")
     const target = rateQueryTarget(p, known)
     const action = (id, label, loading, error) => `<button type="button" data-action="${id}" data-token="${token}" data-provider="${html(p.id)}"
       data-loading="${loading}"
@@ -202,33 +207,35 @@ export async function overviewPage(directory, url, { token, outcome, httpStatus,
       auth: t("使用自定义认证，暂不支持查询在线倍率。", "Online rate lookup does not support this provider’s custom authentication."),
       unknown: t("尚未识别本站的在线倍率接口。", "No supported online rate endpoint is known for this provider."),
     }[target.reason]
-    const groupRates = new Set()
-    const modelRates = new Map()
     const onlineRows = online.filter(row => row.id === p.id)
-    for (const row of onlineRows) {
-      if (row.groupRate !== null) groupRates.add(`${row.groupRate}×`)
-      for (const { model, rate: value } of row.models) {
-        if (!modelRates.has(model)) modelRates.set(model, new Set())
-        modelRates.get(model).add(`${value}×`)
-      }
+    const describe = row => {
+      if (row.variesByModel && row.variesWithTime) return t("倍率随模型和时段变化。", "Multipliers vary by model and time.")
+      if (row.variesByModel) return t("同一把 Key 的模型倍率不同。", "This key has different multipliers across models.")
+      if (row.variesWithTime) return t("站点启用了时段倍率，不能按固定倍率计算。", "The relay uses time-based pricing; a fixed multiplier does not apply.")
+      if (row.models.length) return t("站点未确认这些倍率覆盖该 Key 的所有模型。", "The relay has not confirmed that the reported multipliers cover every model for this key.")
+      return t("站点未提供逐模型倍率，无法确认同一倍率适用于所有模型。", "The relay did not report per-model multipliers; a uniform rate could not be verified.")
     }
     const reported = onlineRows.length ? `<section class="section"><h2>${t("站点在线倍率", "Online relay rates")}</h2>
-      ${groupRates.size ? `<p>${t("分组倍率", "Group multiplier")}：${[...groupRates].join(" / ")}</p>` : ""}
-      ${modelRates.size
-        ? `<p class="muted note">${t("站点返回的逐模型倍率", "Per-model multipliers reported by the relay")}</p><ul class="models">${
-          [...modelRates].map(([model, values]) => `<li><code>${html(model)}</code> · ${[...values].join(" / ")}</li>`).join("")
-        }</ul>`
-        : `<p class="muted note">${t("站点未提供逐模型倍率，无法确认同一倍率适用于所有模型。", "The relay did not report per-model multipliers; a uniform rate could not be verified.")}</p>`}
+      ${onlineRows.map(row => {
+        const slot = onlineRows.length > 1 ? `<p><strong>${slotLabel(row.slot)}</strong></p>` : ""
+        const code = row.error?.match(/^HTTP (\d{3})$/)?.[1]
+        if (row.error) return `<div class="key-result">${slot}<p class="muted">${t("倍率查询未成功", "Rate lookup failed")}${code ? ` · HTTP ${code}` : ""}。</p></div>`
+        return `<div class="key-result">${slot}
+          ${row.groupRate !== null ? `<p>${t("分组倍率", "Group multiplier")}：${row.groupRate}×</p>` : ""}
+          ${row.models.length ? `<ul class="models">${row.models.map(({ model, rate }) => `<li><code>${html(model)}</code> · ${rate}×</li>`).join("")}</ul>` : ""}
+          <p class="muted">${describe(row)}</p></div>`
+      }).join("")}
       </section>` : ""
     const status = {
       queried: t("已读取倍率，未更改 Magpie 配置。", "Online rates read. Magpie settings are unchanged."),
+      partial: t("部分 Key 未能读取，请查看各自结果。", "Some keys could not be checked. See their results below."),
+      failed: t("未能读取倍率，请查看查询结果。", "Could not read online rates. See the results below."),
       configured: t("余额配置已保存到当前供应商。", "Balance settings saved to this provider."),
       repaired: t("已修复当前供应商的余额配置。", "Balance settings repaired for this provider."),
       unchanged: t("当前余额接口已可用。", "The current balance endpoint works."),
       unsupported: [401, 403].includes(httpStatus)
         ? t(`站点余额接口拒绝当前节点（HTTP ${httpStatus}），配置未改动。`, `The balance endpoint denied this provider (HTTP ${httpStatus}). Settings are unchanged.`)
         : t("此节点未返回可用的余额数据，配置未改动。", "This provider did not return usable balance data. Settings are unchanged."),
-      "rate-rejected": t(`站点倍率接口拒绝当前节点（HTTP ${httpStatus}），配置未改动。`, `The rate endpoint denied this provider (HTTP ${httpStatus}). Settings are unchanged.`),
       skipped: t("当前节点不支持自动修复，配置未改动。", "Automatic repair is unavailable. Settings are unchanged."),
       conflicted: t("配置已变化，本次未保存。", "Settings changed before saving. Nothing was saved."),
     }[outcome] || ""
@@ -289,16 +296,10 @@ export function overviewHandler(directory, lookup = queryRelayRates, repair = au
       const ids = [url.searchParams.get("provider")]
       let outcome, httpStatus, online
       if (url.pathname === "/query-rates") {
-        try {
-          const { results } = await lookup({ directory, ids })
-          online = results
-          outcome = "queried"
-        } catch (err) {
-          const denied = err.message?.match(/: HTTP (401|403)$/)
-          if (!denied) throw err
-          outcome = "rate-rejected"
-          httpStatus = Number(denied[1])
-        }
+        const { results } = await lookup({ directory, ids })
+        online = results
+        const successes = results.filter(row => !row.error).length
+        outcome = successes === 0 ? "failed" : successes === results.length ? "queried" : "partial"
       } else {
         const result = await repair({ customDir: directory, ids })
         if (!result.success) return new Response(null, { status: 503, headers })

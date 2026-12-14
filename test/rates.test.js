@@ -52,7 +52,7 @@ test("even legacy apply calls cannot save an unverified uniform rate", async () 
     const result = await syncRelayRates({ directory, ids: ["relay"], apply: true,
       fetchFn: () => Response.json({ ...billing, model_rate_multipliers: { first: 0.12, second: 0.12 } }) })
     expect(result).toEqual({ applied: false, reason: "uniform-key-rate-unverified",
-      results: [{ id: "relay", slot: 1, groupRate: 0.12 }] })
+      results: [{ id: "relay", slot: 1, groupRate: 0.12, variesByModel: false, variesWithTime: false }] })
     expect(await readFile(file, "utf8")).toBe(before)
   } finally {
     await rm(directory, { recursive: true, force: true })

@@ -15,10 +15,19 @@ export async function readProviders(directory) {
 export function keysOf(provider) {
   return [{ key: provider.key }, ...(provider.keys || [])]
     .filter(k => typeof k?.key === "string" && k.key && k.key === k.key.trim())
-    .map(k => ({
-      key: k.key, off: k.off, offUntil: k.offUntil,
+    .map((k, i) => ({
+      key: k.key, off: k.off, offUntil: k.offUntil, slot: i + 1,
       ref: createHash("sha256").update(k.key).digest("hex").slice(0, 10),
     }))
+}
+
+export function activeKeys(provider) {
+  const seen = new Set()
+  return keysOf(provider).filter(k => {
+    if (isOff(k) || seen.has(k.key)) return false
+    seen.add(k.key)
+    return true
+  })
 }
 
 export function isOff(item, now = Date.now()) {
@@ -100,17 +109,16 @@ export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal 
     if (matches.length !== 1 || !origin) {
       throw new Error(`Provider ${id} does not support online rate lookup${reason ? ` (${reason})` : ""}`)
     }
-    const keys = keysOf(p).filter(k => !isOff(k))
-    return { p, origin, keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
+    return { p, origin, keys: activeKeys(p) }
   })
 
   const results = []
-  for (const { p, origin, keys } of selected) for (const [i, k] of keys.entries()) {
+  for (const { p, origin, keys } of selected) for (const k of keys) {
     signal?.throwIfAborted()
     const timeout = AbortSignal.timeout(8000)
     const request = { method: "GET", redirect: "error", headers: { Authorization: `Bearer ${k.key}`, Accept: "application/json" },
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout }
-    let rate
+    const identity = { id: p.id, slot: k.slot }
     try {
       const response = await fetchFn(`${origin}${BILLING}`, request)
       if (!response.ok) {
@@ -119,13 +127,16 @@ export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal 
       }
       let data
       try { data = JSON.parse(await readLimitedText(response)) } catch { throw new Error("Invalid billing response") }
-      rate = readRelayRate(data)
+      const reading = readRelayRate(data)
+      const variesByModel = new Set(reading.models.map(({ rate }) => rate)).size > 1
+      const variesWithTime = data.peak_rate_enabled === true
+      results.push({ ...identity, ...reading, variesByModel, variesWithTime })
     } catch (err) {
+      signal?.throwIfAborted()
       // Never include a URL, response body, or a transport exception here.
-      const reason = err.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Billing response has no usable multipliers)$/)?.[0] || "Billing query failed"
-      throw new Error(`${p.id} / #${i + 1}: ${reason}`)
+      const reason = err?.message?.match(/^(HTTP \d+|Invalid billing response|Not a supported Sub2API Key billing response|Billing response has no usable multipliers)$/)?.[0] || "Billing query failed"
+      results.push({ ...identity, error: reason })
     }
-    results.push({ id: p.id, slot: i + 1, ...rate })
   }
   // Schema 1 reports a group coefficient, never proof of uniform model
   // pricing. Even identical listed model rates cannot prove full coverage.
@@ -135,5 +146,5 @@ export async function queryRelayRates({ directory, ids, fetchFn = fetch, signal 
 export async function syncRelayRates(options) {
   // Backward-compatible CLI/tool call; model prices belong in the overview.
   const reading = await queryRelayRates(options)
-  return { ...reading, results: reading.results.map(({ id, slot, groupRate }) => ({ id, slot, groupRate })) }
+  return { ...reading, results: reading.results.map(({ models, ...row }) => row) }
 }
