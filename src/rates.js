@@ -37,6 +37,11 @@ export function relayOrigin(provider) {
   }
 }
 
+export function canSyncRates(p) {
+  return Boolean(p && !p.account && !p.off && !p.hidden && !p.balanceToken &&
+    !Object.keys(p.headers || {}).length && relayOrigin(p) && keysOf(p).some(k => !k.off))
+}
+
 export function readRelayRate(data) {
   if (data?.object !== "sub2api.key_billing" || data.schema_version !== 1 || data.billing_scope !== "token") {
     throw new Error("Not a supported Sub2API Key billing response")
@@ -59,13 +64,11 @@ export async function syncRelayRates({ directory, ids, apply = false, fetchFn = 
   const selected = [...new Set(ids)].map(id => {
     const matches = providers.filter(p => p?.id === id)
     const p = matches[0]
-    const origin = p && relayOrigin(p)
-    if (matches.length !== 1 || !origin || p.account || p.off || p.hidden || p.balanceToken || Object.keys(p.headers || {}).length) {
+    if (matches.length !== 1 || !canSyncRates(p)) {
       throw new Error(`Provider ${id} is not an enabled Sub2API relay with default Key authentication`)
     }
     const keys = keysOf(p).filter(k => !k.off)
-    if (!keys.length) throw new Error(`Provider ${id} has no enabled Key`)
-    return { p, origin, keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
+    return { p, origin: relayOrigin(p), keys: [...new Map(keys.map(k => [k.ref, k])).values()] }
   })
 
   // Finish reading every selected key before saving any of them.

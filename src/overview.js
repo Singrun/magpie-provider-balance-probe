@@ -1,8 +1,37 @@
 import path from "node:path"
+import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { readProviders, keysOf, relayOrigin } from "./rates.js"
+import { canSyncRates, readProviders, keysOf, relayOrigin, syncRelayRates } from "./rates.js"
+import { readLimitedText } from "./detector.js"
 
 const defaultPort = 3497
+const syncScript = `
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button[data-sync]");
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  const status = document.querySelector("#sync-status");
+  status.textContent = button.dataset.loading;
+  try {
+    const endpoint = new URL("sync-rates" + location.search, location.href);
+    const response = await fetch(endpoint, {method: "POST", credentials: "omit",
+      headers: {"Content-Type": "text/plain;charset=UTF-8"}, body: button.dataset.sync});
+    if (!response.ok) {
+      if (response.status === 409) status.textContent = button.dataset.busy;
+      else throw new Error("sync failed");
+      return;
+    }
+    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const updated = doc.querySelector("main[data-overview]");
+    if (!updated) throw new Error("missing overview");
+    document.querySelector("main[data-overview]").replaceWith(updated);
+  } catch {
+    status.textContent = button.dataset.error;
+  } finally {
+    button.disabled = false;
+  }
+});`
+const syncScriptHash = createHash("sha256").update(syncScript).digest("base64")
 const styles = `
   :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
   body { margin: 0; padding: 24px 18px; }
@@ -18,6 +47,8 @@ const styles = `
   table { border-collapse: collapse; text-align: left; width: 100%; }
   th, td { padding: 8px 10px; border-bottom: 1px solid GrayText; overflow-wrap: anywhere; }
   .muted { color: GrayText; } .scroll { overflow-x: auto; }
+  .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+  button { font: inherit; padding: 5px 10px; }
 `
 const html = value => String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
 const positive = value => Number.isFinite(value) && value > 0
@@ -50,7 +81,7 @@ async function enabledModels() {
   }
 }
 
-export async function overviewPage(directory, url) {
+export async function overviewPage(directory, url, { token, synced } = {}) {
   const chinese = url.searchParams.get("lang")?.startsWith("zh")
   const t = (zh, en) => chinese ? zh : en
   const title = t("供应商速览", "Provider overview")
@@ -82,15 +113,60 @@ export async function overviewPage(directory, url) {
       const r = rateOf(p, k.ref, cache?.[`${p.id} ${k.ref}`])
       return `<tr><th scope="row">${html(k.label)}${k.off || p.off ? t("（已停用）", " (off)") : ""}</th><td>${r.group === null ? "—" : rate(r.group)}</td><td>${explain(r)}</td></tr>`
     }).join("")
+    const sync = token && canSyncRates(p) ? `<button type="button" data-sync="${token}"
+      data-loading="${t("正在读取并保存倍率…", "Reading and saving rates…")}"
+      data-busy="${t("已有同步正在执行，请稍后重试。", "A sync is already running. Try again shortly.")}"
+      data-error="${t("同步未完成。请刷新查看已保存的倍率，再重试。", "Sync did not complete. Refresh to check saved rates before retrying.")}">
+      ${t("同步倍率", "Sync rates")}</button>` : ""
+    const status = synced === undefined ? "" : t(`已同步 ${synced} 把 Key 的倍率。`, `Synced rates for ${synced} ${synced === 1 ? "Key" : "Keys"}.`)
     body += `<h2>${html(p.name || p.id)} <small class="muted">${html(p.id)}</small></h2>
-      <a href="${link(p.id)}">${t("刷新", "Refresh")}</a>
+      <div class="actions"><a href="${link(p.id)}">${t("刷新", "Refresh")}</a>${sync}<span id="sync-status" role="status">${status}</span></div>
       <h2>${t("计费倍率", "Price rates")}</h2>
       <div class="scroll"><table><thead><tr><th scope="col">Key</th><th scope="col">${t("Magpie 读取的分组倍率", "Group rate read by Magpie")}</th><th scope="col">${t("基础估价与来源", "Base estimate and source")}</th></tr></thead><tbody>${rows}</tbody></table></div>
       <p class="muted">${t("同步后的数值以「Key 专属价格倍率」显示。模型单价覆盖、适用的接口或时段规则可能另行影响费用。", "Synced values appear as the Key price rate. Model price overrides and applicable endpoint or time rules may affect the estimate.")}</p>
       <h2>${models ? t("网关显示的启用模型", "Models exposed by the gateway") : t("已配置模型（网关未确认）", "Configured models (gateway unverified)")}</h2>
       ${ids.length ? `<ul>${ids.map(id => `<li>${html(id)}</li>`).join("")}</ul>` : `<p>${t("暂无模型可列出。", "No models to list.")}</p>`}`
   }
-  return `<!doctype html><html lang="${chinese ? "zh" : "en"}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles}:root{color-scheme:${mode}}</style><main><header><h1>${title}</h1></header>${body}</main></html>`
+  return `<!doctype html><html lang="${chinese ? "zh" : "en"}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles}:root{color-scheme:${mode}}</style><main data-overview><header><h1>${title}</h1></header>${body}</main>${token ? `<script>${syncScript}</script>` : ""}</html>`
+}
+
+export function overviewHandler(directory, sync = syncRelayRates) {
+  // Sandboxed Magpie frames have an opaque origin. Require a token from
+  // the read page before accepting a write, even if Origin is "null".
+  const token = randomBytes(24).toString("hex")
+  let syncing = false
+  return async (req, server) => {
+    const url = new URL(req.url)
+    if (url.hostname !== "127.0.0.1") return new Response(null, { status: 404 })
+    const headers = {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+      "Content-Security-Policy": `sandbox allow-scripts; default-src 'none'; script-src 'sha256-${syncScriptHash}'; connect-src 'self' ${url.origin}; style-src 'unsafe-inline'; frame-ancestors 'self' wails://localhost http://wails.localhost`,
+      "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+    }
+    if (req.method === "GET" && url.pathname === "/") {
+      try {
+        return new Response(await overviewPage(directory, url, { token }), { headers })
+      } catch {
+        return new Response("Could not read the provider list.", { status: 503, headers })
+      }
+    }
+    if (req.method !== "POST" || url.pathname !== "/sync-rates") return new Response(null, { status: 404 })
+    if (![null, "null", url.origin].includes(req.headers.get("Origin")) ||
+        await readLimitedText(req).catch(() => "") !== token) return new Response(null, { status: 403 })
+    headers["Access-Control-Allow-Origin"] = "null"
+    if (syncing) return new Response(null, { status: 409, headers })
+    server?.timeout(req, 0)
+    syncing = true
+    try {
+      const { results } = await sync({ directory, ids: [url.searchParams.get("provider")], apply: true })
+      // Re-read the provider file after the native CLI saves it.
+      return new Response(await overviewPage(directory, url, { token, synced: results.length }), { headers })
+    } catch {
+      return new Response(null, { status: 503, headers })
+    } finally {
+      syncing = false
+    }
+  }
 }
 
 let server
@@ -99,23 +175,7 @@ export function startOverview(directory, configuredPort) {
   const value = Number(configuredPort)
   const port = Number.isInteger(value) && value > 0 && value < 65536 ? value : defaultPort
   try {
-    server = Bun.serve({
-      hostname: "127.0.0.1", port,
-      async fetch(req) {
-        const url = new URL(req.url)
-        if (req.method !== "GET" || url.pathname !== "/" || url.hostname !== "127.0.0.1") return new Response(null, { status: 404 })
-        const headers = {
-          "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-          "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self' wails://localhost http://wails.localhost",
-          "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
-        }
-        try {
-          return new Response(await overviewPage(directory, url), { headers })
-        } catch {
-          return new Response("Could not read the provider list.", { status: 503, headers })
-        }
-      },
-    })
+    server = Bun.serve({ hostname: "127.0.0.1", port, fetch: overviewHandler(directory) })
     server.unref?.()
   } catch {
     console.warn(`[provider overview] Could not bind local port ${port}`)
