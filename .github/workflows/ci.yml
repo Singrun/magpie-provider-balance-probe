@@ -22,6 +22,7 @@ jobs:
       - run: node --check src/cache.js
       - run: node --check src/configurator.js
       - run: node --check src/detector.js
-      - run: node --check src/overview.js
       - run: node --check page/overview.js
+      - run: node --check src/overview.js
+      - run: node --check src/rates.js
       - run: npm pack --dry-run
