@@ -8,7 +8,7 @@ import { overviewHandler } from "../src/overview.js"
 test("only a deliberate POST from the overview syncs the selected provider and re-reads the saved rate", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "overview-sync-"))
   try {
-    const p = { id: "relay", name: "Relay", key: "fixture-key", off: false,
+    const p = { id: "relay", name: "Relay", key: "fixture-key", keyName: "private label", off: false,
       chat: "https://relay.example/v1", balanceURL: "https://relay.example/v1/usage", topUpRate: 0.07 }
     const b = { ...p, id: "disabled", off: true }
     const file = path.join(directory, "providers.json")
@@ -28,7 +28,13 @@ test("only a deliberate POST from the overview syncs the selected provider and r
     const token = page.match(/data-sync="([a-f0-9]+)"/)?.[1]
     expect(token).toBeTruthy()
     expect(page).not.toContain(p.key)
+    expect(page).not.toContain(p.keyName)
+    expect(page).toContain("<code>https://relay.example</code>")
+    expect(page).toContain("<details open>")
+    expect(page).toContain("<details>")
     expect(await render("disabled")).not.toContain("data-sync=")
+    const defaultPage = await handler(new Request(`${base}/?lang=zh`)).then(r => r.text())
+    expect(defaultPage).toContain('data-provider="relay"')
     const post = (body, origin) => handler(new Request(`${base}/sync-rates?provider=relay&lang=zh`, {
       method: "POST", body, headers: { Origin: origin },
     }))
@@ -38,8 +44,8 @@ test("only a deliberate POST from the overview syncs the selected provider and r
     const response = await post(token, "null")
     expect(response.status).toBe(200)
     const updated = await response.text()
-    expect(updated).toContain("已同步 1 把 Key 的倍率")
-    expect(updated).toContain("0.28× · Key 专属价格倍率")
+    expect(updated).toContain("倍率已同步。")
+    expect(updated).toContain('<dd class="value">0.28×</dd>')
     expect(calls).toBe(1)
   } finally {
     await rm(directory, { recursive: true, force: true })

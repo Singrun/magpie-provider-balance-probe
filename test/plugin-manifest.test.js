@@ -16,7 +16,7 @@ describe("Magpie 插件清单契约", () => {
     const source = [...sourceFiles, entry].join("\n")
 
     expect(pkg.name).toBe("magpie-provider-balance-probe")
-    expect(pkg.version).toBe("0.0.4")
+    expect(pkg.version).toBe("0.0.5")
     expect(pkg.keywords).toContain("magpie-plugin")
     expect(pkg.magpie.page.file).toBe("page/index.html")
     expect(pkg.magpie.page.service).toEqual({ port: 3497, option: "port" })
