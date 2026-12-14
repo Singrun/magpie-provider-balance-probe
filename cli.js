@@ -7,6 +7,12 @@ import { autoConfigureProviders, getMagpieProvidersPath } from "./src/configurat
 
 async function main() {
   const args = process.argv.slice(2)
+  if (args.includes("--overview")) {
+    if (args.length !== 1) throw new Error("--overview 请单独使用")
+    const { readOverview } = await import("./src/overview.js")
+    console.log(JSON.stringify({ overview: await readOverview(getMagpieProvidersPath()) }))
+    return
+  }
   const force = args.includes("--force") || args.includes("-f")
   const dryRun = args.includes("--dry-run") || args.includes("-d")
 

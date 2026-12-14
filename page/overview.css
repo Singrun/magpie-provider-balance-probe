@@ -1,0 +1,14 @@
+main { max-width: 800px; margin: 0 auto; padding: 24px 16px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; justify-content: space-between; }
+h1 { margin: 0; }
+h2 { margin-top: 24px; }
+#status, #empty, #model-note { color: var(--magpie-muted, inherit); }
+label { margin-right: 10px; }
+select { max-width: 100%; }
+dl { display: grid; grid-template-columns: max-content auto; gap: 4px 16px; }
+dd { margin: 0; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+table { width: 100%; text-align: left; }
+th, td { padding: 6px 10px; overflow-wrap: anywhere; }
+#models { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; }
+#models li { border: 1px solid var(--magpie-line, currentColor); border-radius: 6px; padding: 3px 8px; overflow-wrap: anywhere; min-width: 0; }
